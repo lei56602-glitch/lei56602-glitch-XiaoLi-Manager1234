@@ -94,15 +94,16 @@ class MainActivity : Activity() {
         private var revision = 0
         init {
             val bar = LinearLayout(this@MainActivity)
-            bar.cell(button(if (index == 0) "左栏" else "右栏") {
-                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),100+index)
+            bar.cell(button("位置") {
+                menu("切换位置",listOf(
+                    "手机内部存储" to { if (access()) storage() else authorize() },
+                    "选择其他目录" to { pick() }
+                ))
             })
             bar.cell(button("上级") { up() })
             bar.cell(button("更多") { more() })
-            view.addView(bar, -1, dp(52))
-            path.maxLines = 2
+            view.addView(bar, -1, dp(48))
+            path.maxLines = 3
             view.addView(path)
             view.fill(list)
             list.setOnItemClickListener { _,_,i,_ ->
@@ -111,7 +112,20 @@ class MainActivity : Activity() {
                 if (item.dir) { stack.add(item); refresh() } else actions(item)
             }
             list.setOnItemLongClickListener { _,_,i,_ -> active = index; actions(items[i]); true }
-            prefs.getString("$index",null)?.let { stack.add(docs.root(Uri.parse(it))) }
+            if (!access()) prefs.getString("$index",null)?.let { stack.add(docs.root(Uri.parse(it))) }
+            refresh()
+        }
+
+        private fun pick() {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),100+index)
+        }
+
+        fun storage() {
+            stack.clear()
+            val root = android.os.Environment.getExternalStorageDirectory()
+            stack.add(Item(Uri.fromFile(root),"内部存储",true))
             refresh()
         }
 
@@ -122,25 +136,28 @@ class MainActivity : Activity() {
 
         fun refresh() {
             query = ""
+            val id = ++revision
+            list.adapter = null
             val dir = current ?: run {
-                path.text = "选择目录"
-                path.setOnClickListener { ((view.getChildAt(0) as LinearLayout).getChildAt(0)).performClick() }
+                path.text = "或点此仅选择一个目录"
+                path.setOnClickListener { pick() }
                 return
             }
             path.setOnClickListener(null)
-            val id = ++revision
-            path.text = dir.name
-            list.adapter = null
-            async({ docs.list(dir) }) { rows ->
-                if (revision == id) {
-                    items = rows
+            path.text = "正在读取…"
+            async({ runCatching { docs.list(dir) } }) { result ->
+                if (revision == id) result.onSuccess {
+                    items = it
                     render()
+                }.onFailure {
+                    path.text = "无法读取 · 点击重试或返回上级"
+                    path.setOnClickListener { refresh() }
                 }
             }
         }
 
         private fun render() {
-            val location = if (query.isEmpty()) current?.name else "搜索 · $query"
+            val location = if (query.isEmpty()) current?.file?.absolutePath ?: current?.name else "搜索 · $query"
             path.text = getString(R.string.location,location,items.size)
             list.adapter = object : BaseAdapter() {
                 override fun getCount() = items.size
@@ -148,12 +165,33 @@ class MainActivity : Activity() {
                 override fun getItemId(position: Int) = position.toLong()
                 override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
                     val item = items[position]
-                    return (recycled as? TextView ?: label("",15f)).apply {
-                        text = if (item.dir) "▸  " + item.name else item.name +
-                            if (item.size < 0) "" else "\n" + android.text.format.Formatter.formatFileSize(context,item.size)
-                        setTextColor(if (item.dir) teal else ink)
-                        minHeight = dp(54)
+                    val row = recycled as? LinearLayout ?: LinearLayout(this@MainActivity).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(6),dp(5),dp(4),dp(5))
+                        minimumHeight = dp(53)
+                        addView(ImageView(context),dp(26),dp(26))
+                        val info = column().apply {
+                            setPadding(dp(6),0,0,0)
+                            addView(label("",14f).apply {
+                                setPadding(0,0,0,0); maxLines = 1
+                                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                            })
+                            addView(label("",11f).apply {
+                                setPadding(0,0,0,0); setTextColor(Color.DKGRAY)
+                            })
+                        }
+                        addView(info,LinearLayout.LayoutParams(0,-2,1f))
                     }
+                    (row.getChildAt(0) as ImageView).apply {
+                        setImageResource(if (item.dir) R.drawable.folder else R.drawable.document)
+                    }
+                    val info = row.getChildAt(1) as LinearLayout
+                    (info.getChildAt(0) as TextView).text = item.name
+                    val details = mutableListOf<String>()
+                    if (item.modified > 0) details.add(android.text.format.DateFormat.format("MM-dd HH:mm",item.modified).toString())
+                    if (!item.dir && item.size >= 0) details.add(android.text.format.Formatter.formatShortFileSize(row.context,item.size))
+                    (info.getChildAt(1) as TextView).text = details.joinToString("  ")
+                    return row
                 }
             }
         }
@@ -338,6 +376,50 @@ class MainActivity : Activity() {
         }
     }
 
+    private lateinit var grant: TextView
+    private var allowed = false
+    private fun access() = if (android.os.Build.VERSION.SDK_INT >= 30)
+        android.os.Environment.isExternalStorageManager()
+    else checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+        android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun authorize() {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            try {
+                startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:$packageName")))
+            } catch (_: ActivityNotFoundException) {
+                runCatching { startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+                    .onFailure { toast("请在系统设置中开启所有文件访问权限") }
+            }
+        } else requestPermissions(arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE,
+            android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 55)
+    }
+
+    private fun syncStorage() {
+        val now = access()
+        grant.visibility = if (now) View.GONE else View.VISIBLE
+        if (allowed == now) return
+        allowed = now
+        panels.forEach { panel ->
+            if (now) panel.storage()
+            else if (panel.current?.file != null) {
+                panel.stack.clear()
+                panel.refresh()
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        syncStorage()
+    }
+
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code,permissions,results)
+        if (code == 55) syncStorage()
+    }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         val root = column()
@@ -347,6 +429,8 @@ class MainActivity : Activity() {
             bars
         }
         root.addView(label("小李管理器",22f).apply { setTypeface(null,Typeface.BOLD) })
+        grant = button("授权读取手机存储 · 两栏自动显示文件") { authorize() }
+        root.addView(grant)
         progress = ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = true; visibility = View.INVISIBLE
         }
@@ -357,8 +441,15 @@ class MainActivity : Activity() {
             Panel(i).also { row.cell(it.view) }
         }
         root.fill(row)
-        root.addView(label("长按管理 · 两栏都选目录后可复制、压缩和解包",12f))
+        root.addView(label("长按管理文件 · 点「位置」切换存储目录",12f))
         setContentView(root)
+        if (!access() && !prefs.getBoolean("explained",false)) {
+            prefs.edit().putBoolean("explained",true).apply()
+            AlertDialog.Builder(this).setTitle("在两栏显示手机文件")
+                .setMessage("允许管理所有文件后，左右两栏将自动打开内部存储，可浏览、编辑和删除共享文件。也可以只选择一个目录。")
+                .setPositiveButton("去授权") { _,_ -> authorize() }
+                .setNegativeButton("暂不授权",null).show()
+        }
     }
 
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {

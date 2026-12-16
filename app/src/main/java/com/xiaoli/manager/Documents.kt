@@ -6,35 +6,69 @@ import android.provider.DocumentsContract as D
 import java.io.*
 import java.util.zip.*
 
-data class Item(val uri: Uri, val name: String, val dir: Boolean, val size: Long = -1) {
-    val id get() = D.getDocumentId(uri)
+data class Item(val uri: Uri, val name: String, val dir: Boolean, val size: Long = -1, val modified: Long = 0) {
+    val file get() = if (uri.scheme == "file") File(requireNotNull(uri.path)) else null
+    val id get() = file?.path ?: D.getDocumentId(uri)
+    companion object {
+        fun local(f: File) = Item(Uri.fromFile(f),f.name,f.isDirectory,if (f.isFile) f.length() else -1,f.lastModified())
+    }
 }
 
 class Documents(private val cr: ContentResolver) {
     fun root(tree: Uri) = Item(D.buildDocumentUriUsingTree(tree, D.getTreeDocumentId(tree)), "根目录", true)
 
     fun list(parent: Item): List<Item> {
+        parent.file?.let { folder ->
+            return checkNotNull(folder.listFiles()) { "目录不可读，请检查权限" }
+                .filterNot { java.nio.file.Files.isSymbolicLink(it.toPath()) }
+                .map { Item.local(it) }
+                .sortedWith(compareBy<Item> { !it.dir }.thenBy { it.name.lowercase() })
+        }
         val children = D.buildChildDocumentsUriUsingTree(parent.uri, parent.id)
         val columns = arrayOf(D.Document.COLUMN_DOCUMENT_ID, D.Document.COLUMN_DISPLAY_NAME,
-            D.Document.COLUMN_MIME_TYPE, D.Document.COLUMN_SIZE)
+            D.Document.COLUMN_MIME_TYPE, D.Document.COLUMN_SIZE, D.Document.COLUMN_LAST_MODIFIED)
         return checkNotNull(cr.query(children, columns, null, null, null)) { "读取目录失败" }.use { c ->
             val rows = mutableListOf<Item>()
             while (c.moveToNext()) rows.add(Item(D.buildDocumentUriUsingTree(parent.uri, c.getString(0)),
-                c.getString(1), c.getString(2) == D.Document.MIME_TYPE_DIR, if (c.isNull(3)) -1 else c.getLong(3)))
+                c.getString(1), c.getString(2) == D.Document.MIME_TYPE_DIR, if (c.isNull(3)) -1 else c.getLong(3),c.getLong(4)))
             rows.sortedWith(compareBy<Item> { !it.dir }.thenBy { it.name.lowercase() })
         }
     }
 
-    fun input(item: Item) = checkNotNull(cr.openInputStream(item.uri))
-    fun output(item: Item) = checkNotNull(cr.openOutputStream(item.uri, "wt"))
-    fun delete(item: Item) = check(D.deleteDocument(cr, item.uri)) { "删除失败" }
-    fun rename(item: Item, name: String) = checkNotNull(D.renameDocument(cr, item.uri, Formats.name(name)))
+    fun input(item: Item) = item.file?.inputStream() ?: checkNotNull(cr.openInputStream(item.uri))
+    fun output(item: Item) = item.file?.outputStream() ?: checkNotNull(cr.openOutputStream(item.uri, "wt"))
+    fun delete(item: Item) {
+        val f = item.file
+        if (f == null) check(D.deleteDocument(cr,item.uri)) { "删除失败" }
+        else java.nio.file.Files.walkFileTree(f.toPath(),object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+            override fun visitFile(path: java.nio.file.Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
+                java.nio.file.Files.delete(path)
+                return java.nio.file.FileVisitResult.CONTINUE
+            }
+            override fun postVisitDirectory(dir: java.nio.file.Path, exc: IOException?): java.nio.file.FileVisitResult {
+                if (exc != null) throw exc
+                java.nio.file.Files.delete(dir)
+                return java.nio.file.FileVisitResult.CONTINUE
+            }
+        })
+    }
+
+    fun rename(item: Item, name: String) {
+        Formats.name(name)
+        val f = item.file
+        if (f == null) checkNotNull(D.renameDocument(cr,item.uri,name))
+        else java.nio.file.Files.move(f.toPath(),File(f.parentFile,name).toPath())
+    }
 
     fun create(parent: Item, name: String, dir: Boolean, freshNames: MutableSet<String>? = null, write: (Item) -> Unit = {}): Item {
         Formats.name(name)
         require(freshNames?.add(name.lowercase()) ?: list(parent).none { it.name.equals(name,true) }) { "已有同名项目" }
         val mime = if (dir) D.Document.MIME_TYPE_DIR else "application/octet-stream"
-        val item = Item(checkNotNull(D.createDocument(cr, parent.uri, mime, name)), name, dir)
+        val item = parent.file?.let {
+            val f = File(it,name)
+            check(if (dir) f.mkdir() else f.createNewFile()) { "无法创建，请检查写入权限" }
+            Item.local(f)
+        } ?: Item(checkNotNull(D.createDocument(cr, parent.uri, mime, name)), name, dir)
         try {
             write(item)
         } catch (e: Exception) {
@@ -45,7 +79,17 @@ class Documents(private val cr: ContentResolver) {
     }
 
     private fun checkTarget(src: Item, dest: Item) {
-        if (!src.dir || src.uri.authority != dest.uri.authority) return
+        if (!src.dir) return
+        fun primary(item: Item): String? = item.file?.absolutePath ?:
+            if (item.uri.authority == "com.android.externalstorage.documents" && item.id.startsWith("primary:"))
+                File(android.os.Environment.getExternalStorageDirectory(),item.id.substringAfter(':')).absolutePath else null
+        val from = primary(src)
+        val to = primary(dest)
+        if (from != null && to != null) {
+            require(from != to && !to.startsWith("$from/")) { "不能复制到自身或子目录" }
+            return
+        }
+        if (src.uri.authority != dest.uri.authority) return
         require(src.id != dest.id && !dest.id.startsWith(src.id + "/") &&
             (android.os.Build.VERSION.SDK_INT < 29 || !D.isChildDocument(cr,src.uri,dest.uri))) {
             "请选择源目录外的目标位置"
