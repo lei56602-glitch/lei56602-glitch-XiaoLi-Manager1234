@@ -1,0 +1,9 @@
+<resources>
+    <string name="location">%1$s / %2$d</string>
+    <style name="Manager" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#006960</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#FFFFFF</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

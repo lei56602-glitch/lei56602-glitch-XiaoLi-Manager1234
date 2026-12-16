@@ -1,37 +1,384 @@
 package com.xiaoli.manager
-import android.app.Activity
-import android.os.Bundle
-import android.content.Intent
+
+import android.app.*
+import android.content.*
+import android.graphics.*
 import android.net.Uri
-import android.provider.DocumentsContract
+import android.os.Bundle
+import android.view.*
 import android.widget.*
+import java.io.*
+import java.util.concurrent.Executors
+import org.xmlpull.v1.XmlPullParser
+
 class MainActivity : Activity() {
- private lateinit var panels: Array<LinearLayout>
- override fun onCreate(state: Bundle?) {
-  super.onCreate(state)
-  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16,32,16,16) }
-  root.addView(TextView(this).apply { text = "小李管理器 · 开发版"; textSize = 24f })
-  val row = LinearLayout(this)
-  panels = Array(2) { i -> LinearLayout(this).apply {
-   orientation = LinearLayout.VERTICAL
-   addView(Button(this@MainActivity).apply { text = "选择目录"; setOnClickListener { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION), 100+i) } })
-   row.addView(this, LinearLayout.LayoutParams(0,-1,1f))
-  } }
-  root.addView(row, LinearLayout.LayoutParams(-1,0,1f)); setContentView(root)
- }
- override fun onActivityResult(request: Int, result: Int, data: Intent?) {
-  super.onActivityResult(request,result,data)
-  if(result != RESULT_OK || request !in 100..101) return
-  val uri = data?.data ?: return
-  val panel = panels[request-100]
-  while(panel.childCount>1) panel.removeViewAt(1)
-  val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-  val scroll = ScrollView(this).apply { addView(list) }; panel.addView(scroll)
-  try {
-   val children = DocumentsContract.buildChildDocumentsUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
-   contentResolver.query(children,arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),null,null,null)?.use { c ->
-    while(c.moveToNext()) list.addView(TextView(this).apply { text = c.getString(0); textSize = 16f; setPadding(8,12,8,12) })
-   }
-  } catch(e: Exception) { list.addView(TextView(this).apply { text = "读取失败：" + e.message }) }
- }
+    private val docs by lazy { Documents(contentResolver) }
+    private val worker = Executors.newSingleThreadExecutor()
+    private val prefs by lazy { getSharedPreferences("trees",0) }
+    private lateinit var panels: Array<Panel>
+    private lateinit var progress: ProgressBar
+    private var pending = 0
+    private var active = 0
+    private fun <T> temporary(src: Item, max: Long, action: (File) -> T): T {
+        val file = File.createTempFile("source",".bin",cacheDir)
+        try {
+            docs.input(src).use { input ->
+                file.outputStream().use { out ->
+                    val buffer = ByteArray(65536)
+                    var size = 0L
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        size += n
+                        require(size <= max) { "文件超出处理上限" }
+                        out.write(buffer,0,n)
+                    }
+                }
+            }
+            return action(file)
+        } finally { file.delete() }
+    }
+    private val ink = Color.rgb(24,48,64)
+    private val teal = Color.rgb(0,105,96)
+    private fun dp(n: Int) = (resources.displayMetrics.density*n).toInt()
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    private fun label(s: String, size: Float = 14f) = TextView(this).apply {
+        text = s; textSize = size; setTextColor(ink); setPadding(dp(10),dp(10),dp(10),dp(10))
+    }
+    private fun button(s: String, action: () -> Unit) = label(s).apply {
+        setPadding(dp(2),0,dp(2),0); gravity = Gravity.CENTER; minHeight = dp(48); setTextColor(teal)
+        setBackgroundColor(0xffe2f4f0.toInt()); setOnClickListener { action() }
+    }
+    private fun LinearLayout.cell(view: View) = addView(view, LinearLayout.LayoutParams(0,-1,1f))
+    private fun LinearLayout.fill(view: View) = addView(view, LinearLayout.LayoutParams(-1,0,1f))
+    private fun toast(s: String) = Toast.makeText(this,s,Toast.LENGTH_LONG).show()
+    private fun <T> async(job: () -> T, done: (T) -> Unit) {
+        pending++
+        progress.visibility = View.VISIBLE
+        worker.execute {
+            val result = runCatching(job)
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing) {
+                    if (--pending == 0) progress.visibility = View.INVISIBLE
+                    result.onSuccess(done).onFailure { toast("操作失败 · " + (it.message ?: it.javaClass.simpleName)) }
+                }
+            }
+        }
+    }
+
+    private fun change(job: () -> Unit) = async(job) {
+        toast("操作完成")
+        panels.forEach { it.refresh() }
+    }
+
+    private fun prompt(title: String, initial: String, action: (String) -> Unit) {
+        val field = EditText(this).apply { setSingleLine(); setText(initial); selectAll() }
+        AlertDialog.Builder(this).setTitle(title).setView(field).setNegativeButton("取消",null)
+            .setPositiveButton("确定") { _,_ -> action(field.text.toString()) }.show()
+    }
+
+    private fun menu(title: String, entries: List<Pair<String, () -> Unit>>) {
+        AlertDialog.Builder(this).setTitle(title).setItems(entries.map { it.first }.toTypedArray()) { _,i ->
+            entries[i].second()
+        }.show()
+    }
+
+    inner class Panel(val index: Int) {
+        val view = column()
+        val stack = mutableListOf<Item>()
+        val current get() = stack.lastOrNull()
+        private val path = label("")
+        private val list = ListView(this@MainActivity)
+        private var items = emptyList<Item>()
+        private var query = ""
+        private var revision = 0
+        init {
+            val bar = LinearLayout(this@MainActivity)
+            bar.cell(button(if (index == 0) "左栏" else "右栏") {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),100+index)
+            })
+            bar.cell(button("上级") { up() })
+            bar.cell(button("更多") { more() })
+            view.addView(bar, -1, dp(52))
+            path.maxLines = 2
+            view.addView(path)
+            view.fill(list)
+            list.setOnItemClickListener { _,_,i,_ ->
+                active = index
+                val item = items[i]
+                if (item.dir) { stack.add(item); refresh() } else actions(item)
+            }
+            list.setOnItemLongClickListener { _,_,i,_ -> active = index; actions(items[i]); true }
+            prefs.getString("$index",null)?.let { stack.add(docs.root(Uri.parse(it))) }
+            refresh()
+        }
+
+        fun up() {
+            active = index
+            if (stack.size > 1) { stack.removeAt(stack.lastIndex); refresh() }
+        }
+
+        fun refresh() {
+            query = ""
+            val dir = current ?: run {
+                path.text = "选择目录"
+                path.setOnClickListener { ((view.getChildAt(0) as LinearLayout).getChildAt(0)).performClick() }
+                return
+            }
+            path.setOnClickListener(null)
+            val id = ++revision
+            path.text = dir.name
+            list.adapter = null
+            async({ docs.list(dir) }) { rows ->
+                if (revision == id) {
+                    items = rows
+                    render()
+                }
+            }
+        }
+
+        private fun render() {
+            val location = if (query.isEmpty()) current?.name else "搜索 · $query"
+            path.text = getString(R.string.location,location,items.size)
+            list.adapter = object : BaseAdapter() {
+                override fun getCount() = items.size
+                override fun getItem(position: Int) = items[position]
+                override fun getItemId(position: Int) = position.toLong()
+                override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
+                    val item = items[position]
+                    return (recycled as? TextView ?: label("",15f)).apply {
+                        text = if (item.dir) "▸  " + item.name else item.name +
+                            if (item.size < 0) "" else "\n" + android.text.format.Formatter.formatFileSize(context,item.size)
+                        setTextColor(if (item.dir) teal else ink)
+                        minHeight = dp(54)
+                    }
+                }
+            }
+        }
+
+        private fun more() {
+            val dir = current ?: return toast("请先选择目录")
+            menu(dir.name, listOf(
+                "新建文件夹" to { prompt("文件夹名称","") { change { docs.create(dir,it,true) } } },
+                "新建文本" to { edit(null,dir,false) },
+                "搜索当前目录" to { prompt("文件名包含",query) { key ->
+                    val id = ++revision
+                    async({ docs.list(dir).filter { it.name.contains(key,true) } }) {
+                        if (id == revision) { query = key; items = it; render() }
+                    }
+                } },
+                "刷新全部条目" to { refresh() }
+            ))
+        }
+
+        private fun actions(src: Item) {
+            val other = panels[1-index].current
+            val options = mutableListOf<Pair<String, () -> Unit>>()
+            val here = stack.last()
+            val suffix = src.name.substringAfterLast('.',"").lowercase()
+            if (src.dir) options.add("编译同层 Smali 为新 DEX" to {
+                prompt("仅包含目录第一层的 Smali",src.name+".dex") { filename ->
+                    change {
+                        val files = docs.list(src).filter { !it.dir && it.name.endsWith(".smali",true) }
+                        require(files.size in 1..100) { "请选择包含 1 至 100 个 Smali 文件的目录" }
+                        val tmp = java.nio.file.Files.createTempDirectory(cacheDir.toPath(),"asm").toFile()
+                        try {
+                            var size = 0L
+                            files.forEachIndexed { i, item ->
+                                temporary(item,2097152) { file ->
+                                    size += file.length()
+                                    require(size <= 8388608) { "源码总量超过 8 MiB" }
+                                    file.copyTo(File(tmp,"$i.smali"))
+                                }
+                            }
+                            val dex = File(tmp,"output.dex")
+                            Packages.assemble(tmp,dex)
+                            docs.create(here,filename,false) { target ->
+                                docs.output(target).use { out -> dex.inputStream().use { it.copyTo(out) } }
+                            }
+                        } finally { tmp.deleteRecursively() }
+                    }
+                }
+            })
+            if (!src.dir && suffix == "apk") {
+                options.add("本机签名并验签" to {
+                    AlertDialog.Builder(this@MainActivity).setTitle("使用本机密钥签名？")
+                        .setMessage("仅用于有权处理的 APK。卸载管理器会删除密钥，无法覆盖不同签名的已安装应用。结果另存至当前目录。")
+                        .setNegativeButton("取消",null).setPositiveButton("签名") { _,_ ->
+                            change {
+                                temporary(src,512L*1024*1024) { file ->
+                                    val result = File.createTempFile("signed",".apk",cacheDir)
+                                    try {
+                                        Packages.sign(file,result)
+                                        docs.create(here,src.name.dropLast(4)+"-signed.apk",false) { target ->
+                                            docs.output(target).use { out -> result.inputStream().use { it.copyTo(out) } }
+                                        }
+                                    } finally { result.delete() }
+                                }
+                            }
+                        }.show()
+                })
+            }
+            if (!src.dir && suffix == "dex") options.add("导出 Smali 到当前目录" to {
+                prompt("类名包含（最多 100 个类）","") { filter ->
+                    prompt("输出目录",src.name+"-smali") { folder ->
+                        change {
+                            temporary(src,32L*1024*1024) { file ->
+                                docs.create(here,folder,true) { dir ->
+                                    Packages.smali(file,filter) { name, write ->
+                                        docs.create(dir,name,false) { target ->
+                                            docs.output(target).bufferedWriter().use(write)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            if (!src.dir && suffix in listOf("arsc","xml")) options.add("二进制资源字符串" to {
+                prompt("筛选全局字符串（前 100 条）","") { query ->
+                    async({
+                        temporary(src,16L*1024*1024) { file -> ResourcePool(file.readBytes()).search(query) }
+                    }) { values ->
+                        if (values.isEmpty()) toast("未找到字符串")
+                        else menu("选择等长替换的原文",values.map { old ->
+                            old.take(120) to {
+                                prompt("替换所有完全匹配项",old) { value ->
+                                    prompt("另存为","副本-"+src.name) { name ->
+                                        change {
+                                            temporary(src,16L*1024*1024) { file ->
+                                                val bytes = ResourcePool(file.readBytes()).replace(old,value)
+                                                docs.create(here,name,false) { item -> docs.output(item).use { it.write(bytes) } }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    }
+                }
+            })
+            if (!src.dir) {
+                options.add("文本 / XML 编辑" to { edit(src,stack.last(),false) })
+                options.add("HEX 编辑" to { edit(src,stack.last(),true) })
+                options.add("SHA-256 校验" to {
+                    async({ docs.input(src).use(Formats::digest) }) { hash ->
+                        AlertDialog.Builder(this@MainActivity).setTitle("SHA-256").setMessage(hash)
+                            .setPositiveButton("复制") { _,_ ->
+                                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("SHA-256", hash))
+                            }.show()
+                    }
+                })
+            }
+            if (other != null) {
+                options.add("复制到对栏" to { change { docs.copy(src,other) } })
+                options.add("压缩备份到对栏" to { prompt("ZIP 文件名",src.name+".zip") { change { docs.pack(src,other,it,false) } } })
+                if (src.dir) options.add("重打包到对栏（未签名 APK）" to {
+                    prompt("未签名 APK 文件名",src.name+"-unsigned.apk") { change { docs.pack(src,other,it,true) } }
+                }) else options.add("解压 / 还原到对栏" to {
+                    prompt("新目录名称",src.name.substringBeforeLast('.')+"-解包") { change { docs.unpack(src,other,it) } }
+                })
+            }
+            val parent = stack.last()
+            options.add("重命名" to { prompt("重命名",src.name) { name ->
+                change {
+                    require(docs.list(parent).none { it.id != src.id && it.name.equals(name,true) }) { "名称已存在" }
+                    docs.rename(src,name)
+                }
+            } })
+            options.add("删除" to {
+                AlertDialog.Builder(this@MainActivity).setTitle("永久删除？")
+                    .setMessage(src.name + if (src.dir) " 及全部子项目" else "")
+                    .setNegativeButton("取消",null).setPositiveButton("删除") { _,_ -> change { docs.delete(src) } }.show()
+            })
+            menu(src.name,options)
+        }
+    }
+
+    private fun edit(src: Item?, parent: Item, hex: Boolean) {
+        async({
+            if (src == null) "" else docs.input(src).use { input ->
+                val limit = if (hex) 65536 else 524288
+                val bytes = ByteArray(limit+1)
+                var count = 0
+                while (count <= limit) {
+                    val n = input.read(bytes,count,bytes.size-count)
+                    if (n < 0) break
+                    count += n
+                }
+                require(count <= limit) { "编辑上限为 ${limit/1024} KiB" }
+                if (hex) Formats.hex(bytes.copyOf(count)) else
+                    Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes,0,count)).toString()
+            }
+        }) { initial ->
+            val editor = EditText(this).apply {
+                typeface = Typeface.MONOSPACE; gravity = Gravity.TOP; textSize = 14f
+                setText(initial); minLines = 8; maxLines = 18
+            }
+            AlertDialog.Builder(this).setTitle(src?.name ?: "新建文本").setView(editor)
+                .setNegativeButton("取消",null).setPositiveButton("另存为",null).show().apply {
+                    getButton(-1).setOnClickListener {
+                        prompt("保存副本",src?.let { "副本-"+it.name } ?: "新文件.txt") { name ->
+                            val value = editor.text.toString()
+                            async({
+                                val data = if (hex) Formats.decode(value) else value.toByteArray()
+                                if (!hex && name.endsWith(".xml",true)) {
+                                    val parser = android.util.Xml.newPullParser()
+                                    parser.setInput(StringReader(value))
+                                    while (parser.next() != XmlPullParser.END_DOCUMENT) {}
+                                }
+                                docs.create(parent,name,false) { item -> docs.output(item).use { it.write(data) } }
+                            }) { dismiss(); panels.forEach { it.refresh() } }
+                        }
+                    }
+                }
+        }
+    }
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        val root = column()
+        root.setBackgroundColor(Color.WHITE)
+        root.setOnApplyWindowInsetsListener { view, bars ->
+            view.setPadding(bars.systemWindowInsetLeft,bars.systemWindowInsetTop,bars.systemWindowInsetRight,bars.systemWindowInsetBottom)
+            bars
+        }
+        root.addView(label("小李管理器",22f).apply { setTypeface(null,Typeface.BOLD) })
+        progress = ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true; visibility = View.INVISIBLE
+        }
+        root.addView(progress,-1,dp(4))
+        val row = LinearLayout(this)
+        panels = Array(2) { i ->
+            if (i == 1) row.addView(View(this).apply { setBackgroundColor(0xffdee7ea.toInt()) },dp(1),-1)
+            Panel(i).also { row.cell(it.view) }
+        }
+        root.fill(row)
+        root.addView(label("长按管理 · 两栏都选目录后可复制、压缩和解包",12f))
+        setContentView(root)
+    }
+
+    override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        super.onActivityResult(request,result,data)
+        if (result != RESULT_OK || request !in 100..101) return
+        val uri = data?.data ?: return
+        active = request-100
+        runCatching {
+            val mode = if (data.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            else Intent.FLAG_GRANT_READ_URI_PERMISSION
+            contentResolver.takePersistableUriPermission(uri,mode)
+            prefs.edit().putString("$active",uri.toString()).apply()
+        }.onFailure { toast("仅本次访问有效") }
+        panels[active].apply { stack.clear(); stack.add(docs.root(uri)); refresh() }
+    }
+
+    override fun onBackPressed() {
+        if (panels[active].stack.size > 1) panels[active].up() else super.onBackPressed()
+    }
+
+    override fun onDestroy() { worker.shutdown(); super.onDestroy() }
 }
