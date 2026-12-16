@@ -1,6 +1,6 @@
 # 小李管理器
 
-中文 Android 双栏文件与 APK 管理工具，包名 `com.xiaoli.manager`。开发版支持 Android 8.0 及以上，无登录、广告或付费墙。应用不申请联网权限，不上传用户文件或密钥。
+中文 Android 双栏文件与 APK 管理工具，包名 `com.xiaoli.manager`。开发版支持 Android 8.0 及以上，无登录、广告或付费墙。网络权限用于用户发起的 WebDAV 连接。无自动上传，签名密钥仅保存在设备上。
 
 ## 使用
 
@@ -25,6 +25,17 @@ gradle clean :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 
 ## 边界
 
-当前为开发版。尚未内置 Root、Shizuku、独立网络协议客户端或可选 AI。设备端文件提供方、Android Keystore、Android 17 真机兼容性及完整安装流程仍需实测。自动化构建和测试通过后才可发布。
+当前为 1.2 开发版。设备端文件提供方、Android Keystore、Android 17 真机兼容性及完整安装流程仍需实测。自动化构建和测试通过后才可发布。
 
-独立开发。使用 AOSP apksig 8.7.3（Apache 2.0）、smali / baksmali / dexlib2 2.5.2（BSD 3-Clause 等）和 ANTLR 运行库（BSD）。许可文本随包放在 `assets/licenses`。
+独立开发。使用 AOSP apksig 9.5.3、OkHttp 4.12.0（Apache 2.0）、Shizuku API 13.1.5（MIT）、Kotlin 标准库（Apache 2.0）、smali / baksmali / dexlib2 2.5.2（BSD 3-Clause 等）和 ANTLR 运行库（BSD）。许可文本随包放在 `assets/licenses`。
+
+## 1.2 新功能
+
+两栏独立记忆本机目录与系统授权的目录，重新进入前台时刷新。原目录已删除时尝试返回可读的父目录。请先打开要作为保存位置的目录，再点该栏「更多」。
+
+- AI 分类整理使用本机朴素贝叶斯分类器，依据文件名和扩展名计算类别。内置少量中文和英文样例，未识别的归入「其他」。仅处理当前层，预览确认后将文件复制到对栏的新目录，不移动原文件。目标如果是第三方云盘，提供方可能同步副本。
+- WebDAV 支持 HTTPS 和 Basic 认证，使用服务商给出的最终目录地址，不跟随重定向。可以浏览、建目录、重命名、下载、上传和删除单个远程文件。账号与密码只用于本次连接，不写入偏好设置。上传前核对目标服务器，上传请求带有禁止覆盖的条件，服务端必须支持该条件。删除远程文件不可撤销。
+- Root 和 Shizuku 提供 system、vendor、product 的只读浏览和单文件导出，跳过符号链接。Root 需要已有的 su 授权环境。Shizuku 需要用户自行安装、启动服务并批准访问。没有系统写入、提权安装或任意命令输入功能。
+- Google Play 限制所有文件访问权限。该权限用于直接管理手机共享存储，若通过 Play 上架须提交权限用途声明。也可以拒绝授权并使用系统目录选择器。
+
+测试包含本机临时 HTTPS 服务上的文件往返，以及模拟 WebDAV 目录、重命名等请求。测试不连接用户网盘。Root 和 Shizuku 的系统授权与导出需在相应设备上验证。

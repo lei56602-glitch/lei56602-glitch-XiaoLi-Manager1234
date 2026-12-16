@@ -1,6 +1,7 @@
 package com.xiaoli.manager
 
 import android.app.*
+import rikka.shizuku.Shizuku
 import android.content.*
 import android.graphics.*
 import android.net.Uri
@@ -112,14 +113,58 @@ class MainActivity : Activity() {
                 if (item.dir) { stack.add(item); refresh() } else actions(item)
             }
             list.setOnItemLongClickListener { _,_,i,_ -> active = index; actions(items[i]); true }
-            if (!access()) prefs.getString("$index",null)?.let { stack.add(docs.root(Uri.parse(it))) }
-            refresh()
+
         }
 
         private fun pick() {
                 startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
                         Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),100+index)
+        }
+
+        private fun remember() {
+            val dir = current ?: return
+            val file = dir.file
+            val edit = prefs.edit()
+            if (file != null) edit.putString("local$index",file.path).remove("trail$index").remove("$index")
+            else {
+                val trail = org.json.JSONArray()
+                stack.drop(1).forEach {
+                    trail.put(org.json.JSONArray().put(it.uri.toString()).put(it.name))
+                }
+                edit.putString("trail$index",trail.toString()).remove("local$index")
+            }
+            edit.apply()
+        }
+
+        fun restore() {
+            val tree = prefs.getString("$index",null)
+            if (tree != null && contentResolver.persistedUriPermissions.any { it.uri.toString() == tree && it.isReadPermission }) {
+                stack.clear()
+                stack.add(docs.root(Uri.parse(tree)))
+                runCatching {
+                    val entries = org.json.JSONArray(prefs.getString("trail$index","[]"))
+                    for (i in 0 until entries.length()) {
+                        val pair = entries.getJSONArray(i)
+                        stack.add(Item(Uri.parse(pair.getString(0)),pair.getString(1),true))
+                    }
+                }
+                refresh()
+            } else if (access()) {
+                val root = android.os.Environment.getExternalStorageDirectory()
+                val saved = prefs.getString("local$index",null)
+                if (saved == null) storage()
+                else {
+                    val ticket = ++revision
+                    async({ History.ancestors(root,File(saved)) }) { dirs ->
+                        if (revision == ticket) {
+                            stack.clear()
+                            dirs.forEach { stack.add(Item(Uri.fromFile(it),if (it == root) "内部存储" else it.name,true)) }
+                            refresh()
+                        }
+                    }
+                }
+            } else refresh()
         }
 
         fun storage() {
@@ -147,9 +192,16 @@ class MainActivity : Activity() {
             path.text = "正在读取…"
             async({ runCatching { docs.list(dir) } }) { result ->
                 if (revision == id) result.onSuccess {
+                    remember()
                     items = it
                     render()
                 }.onFailure {
+                    if (stack.size > 1) {
+                        stack.removeAt(stack.lastIndex)
+                        toast("目录不可用，已返回上级")
+                        refresh()
+                        return@onFailure
+                    }
                     path.text = "无法读取 · 点击重试或返回上级"
                     path.setOnClickListener { refresh() }
                 }
@@ -199,6 +251,13 @@ class MainActivity : Activity() {
         private fun more() {
             val dir = current ?: return toast("请先选择目录")
             menu(dir.name, listOf(
+                "AI 分类整理 · 本机" to {
+                    val target = panels[1-index].current
+                    if (target == null) toast("请先选择对栏目录") else organize(dir,target)
+                },
+                "网络文件 · WebDAV" to { webLogin(dir) },
+                "Shizuku · 只读导出" to { connectShizuku(dir) },
+                "Root · 只读导出" to { browse(SystemReader(null),dir,"Root · 只读") },
                 "新建文件夹" to { prompt("文件夹名称","") { change { docs.create(dir,it,true) } } },
                 "新建文本" to { edit(null,dir,false) },
                 "搜索当前目录" to { prompt("文件名包含",query) { key ->
@@ -376,7 +435,142 @@ class MainActivity : Activity() {
         }
     }
 
+    private val organizer by lazy { Organizer() }
+    private fun organize(source: Item, target: Item) {
+        async({
+            val files = docs.list(source).filterNot { it.dir }
+            require(files.isNotEmpty()) { "当前目录没有文件" }
+            files.groupBy { organizer.predict(it.name) }
+        }) { groups ->
+            val preview = groups.entries.joinToString("\n") { (category,files) ->
+                "$category · ${files.size} 个\n" + files.take(3).joinToString("、") { it.name.take(35) }
+            }
+            AlertDialog.Builder(this).setTitle("本机 AI 分类预览")
+                .setMessage("仅分析当前层文件名，分类可能有误。复制到对栏新目录，保留原件。\n\n$preview")
+                .setNegativeButton("取消",null).setPositiveButton("复制分类结果") { _,_ ->
+                    prompt("对栏新目录","分类整理") { name ->
+                        change {
+                            docs.create(target,name,true) { folder ->
+                                groups.forEach { (category,files) ->
+                                    docs.create(folder,category,true) { dest ->
+                                        files.forEach { docs.copy(it,dest) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }.show()
+        }
+    }
+
+    private fun webLogin(target: Item) {
+        val fields = column()
+        fun field(title: String) = EditText(this).apply {
+            hint = title
+            setSingleLine()
+            fields.addView(this)
+        }
+        val address = field("https://主机/目录/")
+        val user = field("用户名（可选）")
+        val password = field("密码（仅本次连接）")
+        password.inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        AlertDialog.Builder(this).setTitle("连接 HTTPS WebDAV").setView(fields)
+            .setNegativeButton("取消",null).setPositiveButton("连接") { _,_ ->
+                val url = address.text.toString()
+                val account = user.text.toString()
+                val secret = password.text.toString()
+                password.text.clear()
+                async({ WebDav(url,account,secret) }) { browse(it,target,"WebDAV · "+it.url(emptyList(),true).host) }
+            }.show()
+    }
+
+    private fun browse(reader: Reader, target: Item, title: String, path: List<String> = emptyList()) {
+        fun again() = browse(reader,target,title,path)
+        fun update(job: () -> Unit) = async(job) { toast("操作完成"); again() }
+        async({ reader.list(path).sortedWith(compareBy<Entry> { !it.directory }.thenBy { it.name.lowercase() }) }) { rows ->
+            val options = mutableListOf<Pair<String, () -> Unit>>()
+            if (path.isNotEmpty()) options.add("↑ 返回上级" to { browse(reader,target,title,path.dropLast(1)) })
+            options.add("刷新目录" to { again() })
+            if (reader is WebDav) {
+                options.add("＋ 新建远程文件夹" to { prompt("远程目录名","") { update { reader.mkdir(path+it) } } })
+                options.add("↑ 从当前栏上传文件" to {
+                    async({ docs.list(target).filterNot { it.dir } }) { files ->
+                        if (files.isEmpty()) toast("当前栏没有文件")
+                        else menu("选择一个文件",files.map { file ->
+                            file.name to {
+                                AlertDialog.Builder(this).setTitle("确认发送文件？")
+                                    .setMessage(file.name+"\n→ "+reader.url(path,true))
+                                    .setNegativeButton("取消",null).setPositiveButton("上传") { _,_ ->
+                                        update { reader.upload(path+file.name) { docs.input(file) } }
+                                    }.show()
+                            }
+                        })
+                    }
+                })
+            }
+            for (row in rows) {
+                val next = path + row.name
+                options.add((if (row.directory) "▸  " else "    ")+row.name to {
+                    val actions = mutableListOf<Pair<String, () -> Unit>>()
+                    if (row.directory) actions.add("打开目录" to { browse(reader,target,title,next) })
+                    else actions.add("保存至当前栏" to {
+                        prompt("另存至 "+target.name,row.name) { name ->
+                            change { docs.create(target,name,false) { dst -> docs.output(dst).use { reader.download(next,it) } } }
+                        }
+                    })
+                    if (reader is WebDav) {
+                        actions.add("远程重命名" to { prompt("新名称",row.name) { update { reader.rename(next,it,row.directory) } } })
+                        if (!row.directory) actions.add("删除远程文件" to {
+                            AlertDialog.Builder(this).setTitle("确认永久删除远程文件？")
+                                .setMessage(reader.url(next,false).toString())
+                                .setNegativeButton("取消",null).setPositiveButton("删除") { _,_ -> update { reader.deleteFile(next) } }.show()
+                        })
+                    }
+                    actions.add("返回列表" to { again() })
+                    if (row.directory && reader !is WebDav) browse(reader,target,title,next)
+                    else menu(row.name,actions)
+                })
+            }
+            menu(title+"\n/"+path.joinToString("/"),options)
+        }
+    }
+
+    private var shTarget: Item? = null
+    private val serviceArgs by lazy {
+        Shizuku.UserServiceArgs(ComponentName(this,StorageService::class.java))
+            .daemon(false).processNameSuffix("storage").version(3)
+    }
+    private var bound = false
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, binder: android.os.IBinder) {
+            runOnUiThread {
+                if (!isDestroyed) shTarget?.let { browse(SystemReader(IStorage.Stub.asInterface(binder)),it,"Shizuku · 只读") }
+            }
+        }
+        override fun onServiceDisconnected(name: ComponentName) { bound = false }
+    }
+    private val permissionListener = Shizuku.OnRequestPermissionResultListener { code,result ->
+        if (code == 77) {
+            if (result == android.content.pm.PackageManager.PERMISSION_GRANTED) shTarget?.let { connectShizuku(it) }
+            else toast("Shizuku 未获授权")
+        }
+    }
+    private fun connectShizuku(target: Item) {
+        shTarget = target
+        runCatching {
+            check(Shizuku.pingBinder()) { "请安装并启动 Shizuku 服务" }
+            if (Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                Shizuku.requestPermission(77)
+            } else {
+                if (bound) Shizuku.unbindUserService(serviceArgs,connection,true)
+                Shizuku.bindUserService(serviceArgs,connection)
+                bound = true
+            }
+        }.onFailure { toast(it.message ?: "无法连接 Shizuku") }
+    }
+
     private lateinit var grant: TextView
+    private var initialized = false
     private var allowed = false
     private fun access() = if (android.os.Build.VERSION.SDK_INT >= 30)
         android.os.Environment.isExternalStorageManager()
@@ -399,7 +593,16 @@ class MainActivity : Activity() {
     private fun syncStorage() {
         val now = access()
         grant.visibility = if (now) View.GONE else View.VISIBLE
-        if (allowed == now) return
+        if (!initialized) {
+            initialized = true
+            allowed = now
+            panels.forEach { it.restore() }
+            return
+        }
+        if (allowed == now) {
+            panels.forEach { it.refresh() }
+            return
+        }
         allowed = now
         panels.forEach { panel ->
             if (now) panel.storage()
@@ -422,6 +625,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        Shizuku.addRequestPermissionResultListener(permissionListener)
         val root = column()
         root.setBackgroundColor(Color.WHITE)
         root.setOnApplyWindowInsetsListener { view, bars ->
@@ -441,7 +645,7 @@ class MainActivity : Activity() {
             Panel(i).also { row.cell(it.view) }
         }
         root.fill(row)
-        root.addView(label("长按管理文件 · 点「位置」切换存储目录",12f))
+        root.addView(label("更多 · AI 分类、WebDAV、Root 和 Shizuku",12f))
         setContentView(root)
         if (!access() && !prefs.getBoolean("explained",false)) {
             prefs.edit().putBoolean("explained",true).apply()
@@ -471,5 +675,10 @@ class MainActivity : Activity() {
         if (panels[active].stack.size > 1) panels[active].up() else super.onBackPressed()
     }
 
-    override fun onDestroy() { worker.shutdown(); super.onDestroy() }
+    override fun onDestroy() {
+        Shizuku.removeRequestPermissionResultListener(permissionListener)
+        if (bound) runCatching { Shizuku.unbindUserService(serviceArgs,connection,true) }
+        worker.shutdown()
+        super.onDestroy()
+    }
 }
