@@ -84,6 +84,114 @@ class MainActivity : Activity() {
         }.show()
     }
 
+    private fun saved(key: String) = prefs.getStringSet(key,emptySet()).orEmpty()
+    private fun toggle(key: String, item: Item) {
+        val values = saved(key).toMutableSet()
+        val uri = item.uri.toString()
+        if (!values.add(uri)) values.remove(uri)
+        prefs.edit().putStringSet(key,values).apply()
+        panels.forEach { it.refresh() }
+    }
+
+    private fun settings() {
+        val box = column().apply { setPadding(dp(18),dp(6),dp(18),0) }
+        val dots = CheckBox(this).apply {
+            text = "隐藏以点开头的文件和文件夹"
+            isChecked = prefs.getBoolean("dots",true)
+        }
+        val reveal = CheckBox(this).apply {
+            text = "显示手动隐藏的项目"
+            isChecked = prefs.getBoolean("reveal",false)
+        }
+        val filter = EditText(this).apply {
+            hint = "*.jpg,*.png 或 !*.tmp"
+            setText(prefs.getString("filter",""))
+            setSingleLine()
+        }
+        box.addView(dots)
+        box.addView(reveal)
+        box.addView(label("文件过滤 · 多条用逗号分隔",16f))
+        box.addView(filter)
+        box.addView(label("输入名称关键词或 *.pdf，前加 ! 排除。留空显示全部类型，文件夹始终可进入。仅影响列表，复制或分享文件夹时仍包含隐藏内容。",13f))
+        box.addView(button("清空过滤条件") { filter.setText("") })
+        AlertDialog.Builder(this).setTitle("显示与过滤").setView(ScrollView(this).apply { addView(box) })
+            .setNegativeButton("取消",null).setPositiveButton("保存") { _,_ ->
+                prefs.edit().putBoolean("dots",dots.isChecked).putBoolean("reveal",reveal.isChecked)
+                    .putString("filter",filter.text.toString().trim()).apply()
+                panels.forEach { it.refresh() }
+            }.show()
+    }
+
+    private fun visible(rows: List<Item>): List<Item> {
+        val rules = FileRules(prefs.getBoolean("dots",true),prefs.getString("filter","").orEmpty())
+        val hidden = if (prefs.getBoolean("reveal",false)) emptySet() else saved("hidden")
+        val pinned = saved("pinned")
+        return rows.filter { rules.visible(it.name,it.dir) && it.uri.toString() !in hidden }
+            .sortedByDescending { it.uri.toString() in pinned }
+    }
+
+    private var installPending: Item? = null
+
+    private fun launch(item: Item, choose: Boolean = false, share: Boolean = false) {
+        val ext = item.name.substringAfterLast('.',"").lowercase()
+        val mime = FileRules.type(ext) ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: runCatching { contentResolver.getType(item.uri) }.getOrNull() ?: "*/*"
+        if (!share && !choose && mime == FileRules.APK && !packageManager.canRequestPackageInstalls()) {
+            AlertDialog.Builder(this).setTitle("允许安装应用")
+                .setMessage("请在系统设置中允许来自小李管理器的安装请求。返回后由系统安装器确认安装。")
+                .setNegativeButton("取消",null).setPositiveButton("去设置") { _,_ ->
+                    installPending = item
+                    runCatching {
+                        startActivityForResult(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")),90)
+                    }.onFailure { installPending = null; toast("请在系统设置中允许安装未知应用") }
+                }.show()
+            return
+        }
+        runCatching {
+            val uri = item.file?.let {
+                androidx.core.content.FileProvider.getUriForFile(this,"$packageName.files",it)
+            } ?: item.uri
+            val intent = if (share) Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM,uri)
+            } else Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime)
+            intent.clipData = ClipData.newRawUri(item.name,uri)
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(if (share || choose) Intent.createChooser(intent,if (share) "分享到" else "打开方式") else intent)
+        }.onFailure { toast("未找到可用应用或文件不可读，可长按选择其他工具") }
+    }
+
+    private fun exportZip(src: Item) {
+        async({
+            val base = File(cacheDir,"exports").apply { mkdirs() }
+            base.listFiles()?.filter { System.currentTimeMillis()-it.lastModified() > 86400000 }
+                ?.forEach { it.deleteRecursively() }
+            val tmp = java.nio.file.Files.createTempDirectory(base.toPath(),"zip").toFile()
+            val name = src.name+".zip"
+            docs.pack(src,Item.local(tmp),name,false)
+            Item.local(File(tmp,name))
+        }) { launch(it,share=true) }
+    }
+
+    private fun details(src: Item) {
+        val where = src.file?.path ?: src.uri.toString()
+        async({
+            val info = if (src.dir) {
+                val entries = docs.list(src)
+                "子文件夹 ${entries.count { it.dir }} · 文件 ${entries.count { !it.dir }}"
+            } else if (src.size >= 0) "${src.size} 字节" else "大小未知"
+            val date = if (src.modified > 0) java.text.DateFormat.getDateTimeInstance().format(java.util.Date(src.modified)) else "未知"
+            "$where\n\n$info\n修改时间 $date"
+        }) { value -> AlertDialog.Builder(this).setTitle(src.name).setMessage(value)
+            .setPositiveButton("关闭",null).show() }
+    }
+
+    private fun copyText(value: String) {
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("路径",value))
+        toast("已复制")
+    }
+
     inner class Panel(val index: Int) {
         val view = column()
         val stack = mutableListOf<Item>()
@@ -98,6 +206,11 @@ class MainActivity : Activity() {
             bar.cell(button("位置") {
                 menu("切换位置",listOf(
                     "手机内部存储" to { if (access()) storage() else authorize() },
+                    "Android/data" to {
+                        val data = File(android.os.Environment.getExternalStorageDirectory(),"Android/data")
+                        dataAccess(Item(Uri.fromFile(data),"data",true))
+                    },
+                    "书签" to { bookmarks() },
                     "选择其他目录" to { pick() }
                 ))
             })
@@ -110,7 +223,12 @@ class MainActivity : Activity() {
             list.setOnItemClickListener { _,_,i,_ ->
                 active = index
                 val item = items[i]
-                if (item.dir) { stack.add(item); refresh() } else actions(item)
+                when {
+                    !item.dir -> launch(item)
+                    item.file == File(android.os.Environment.getExternalStorageDirectory(),"Android/data") &&
+                        android.os.Build.VERSION.SDK_INT >= 30 -> dataAccess(item)
+                    else -> { stack.add(item); refresh() }
+                }
             }
             list.setOnItemLongClickListener { _,_,i,_ -> active = index; actions(items[i]); true }
 
@@ -193,7 +311,7 @@ class MainActivity : Activity() {
             async({ runCatching { docs.list(dir) } }) { result ->
                 if (revision == id) result.onSuccess {
                     remember()
-                    items = it
+                    items = visible(it)
                     render()
                 }.onFailure {
                     if (stack.size > 1) {
@@ -211,6 +329,15 @@ class MainActivity : Activity() {
         private fun render() {
             val location = if (query.isEmpty()) current?.file?.absolutePath ?: current?.name else "搜索 · $query"
             path.text = getString(R.string.location,location,items.size)
+            if (items.isEmpty()) {
+                path.text = if (current?.file == File(android.os.Environment.getExternalStorageDirectory(),"Android/data"))
+                    "系统限制或目录为空 · 点此选择授权方式" else "无可见项目 · 点此检查过滤"
+                path.setOnClickListener {
+                    val here = current
+                    if (here?.file == File(android.os.Environment.getExternalStorageDirectory(),"Android/data")) dataAccess(requireNotNull(here))
+                    else settings()
+                }
+            }
             list.adapter = object : BaseAdapter() {
                 override fun getCount() = items.size
                 override fun getItem(position: Int) = items[position]
@@ -263,11 +390,108 @@ class MainActivity : Activity() {
                 "搜索当前目录" to { prompt("文件名包含",query) { key ->
                     val id = ++revision
                     async({ docs.list(dir).filter { it.name.contains(key,true) } }) {
-                        if (id == revision) { query = key; items = it; render() }
+                        if (id == revision) { query = key; items = visible(it); render() }
                     }
                 } },
                 "刷新全部条目" to { refresh() }
             ))
+        }
+
+        private fun dataAccess(dir: Item) {
+            val target = panels[1-index].current ?: current
+            menu("Android/data · 系统可能限制访问",listOf(
+                "普通浏览（仅显示系统允许的内容）" to {
+                    if (!access()) authorize()
+                    else {
+                        val root = android.os.Environment.getExternalStorageDirectory()
+                        stack.clear()
+                        stack.add(Item(Uri.fromFile(root),"内部存储",true))
+                        stack.add(Item(Uri.fromFile(File(root,"Android")),"Android",true))
+                        stack.add(dir)
+                        refresh()
+                    }
+                },
+                "Shizuku 授权只读浏览并导出" to {
+                    if (target == null) toast("请先选择一个保存目录")
+                    else AlertDialog.Builder(this@MainActivity).setTitle("读取共享存储 Android/data")
+                        .setMessage("仅在已授权的 Shizuku 服务允许时读取。保存位置为 "+(target.file?.path ?: target.name))
+                        .setNegativeButton("取消",null).setPositiveButton("继续") { _,_ ->
+                            connectShizuku(target,true)
+                        }.show()
+                },
+                "通过系统文件选择器授权" to { pick() }
+            ))
+        }
+
+        private fun bookmarks() {
+            val keys = saved("marks")
+            if (keys.isEmpty()) return toast("长按文件夹添加书签")
+            menu("书签",keys.map { raw ->
+                val uri = Uri.parse(raw)
+                (uri.lastPathSegment ?: raw) to {
+                    val folder = Item(uri,uri.lastPathSegment?.substringAfterLast('/') ?: "书签",true)
+                    menu(folder.name,listOf(
+                        "打开" to {
+                            val file = folder.file
+                            if (file != null && !access()) authorize()
+                            else if (file != null) {
+                                prefs.edit().putString("local$index",file.path).remove("$index").apply()
+                                restore()
+                            } else {
+                                val tree = android.provider.DocumentsContract.buildTreeDocumentUri(
+                                    requireNotNull(uri.authority),android.provider.DocumentsContract.getTreeDocumentId(uri))
+                                prefs.edit().putString("$index",tree.toString()).apply()
+                                stack.clear()
+                                stack.add(docs.root(tree))
+                                if (stack.last().id != folder.id) stack.add(folder)
+                                refresh()
+                            }
+                        },
+                        "移除书签" to { toggle("marks",folder) }
+                    ))
+                }
+            })
+        }
+
+        private fun sheet(src: Item, other: Item?, parent: Item, entries: List<Pair<String,()->Unit>>) {
+            val key = src.uri.toString()
+            val location = src.file?.path ?: key
+            val canMove = other?.file != null && src.file != null && parent.uri != other.uri
+            fun runEntry(title: String) = entries.first { it.first == title }.second()
+            val tools = listOf(
+                Tool("复制 →","copy",other != null && other.uri != parent.uri) { runEntry("复制到对栏") },
+                Tool("移动 →","move",canMove) {
+                    AlertDialog.Builder(this@MainActivity).setTitle("移动到对栏？")
+                        .setMessage(src.name+"\n→ "+other?.file?.path).setNegativeButton("取消",null)
+                        .setPositiveButton("移动") { _,_ -> change { docs.moveLocal(src,requireNotNull(other)) } }.show()
+                },
+                Tool("重命名","edit") { runEntry("重命名") },
+                Tool("删除","delete") { runEntry("删除") },
+                Tool(if (src.dir) "分享 ZIP" else "分享","share") {
+                    if (src.dir) AlertDialog.Builder(this@MainActivity).setTitle("打包并分享？")
+                        .setMessage("ZIP 将包含目录内的隐藏文件和过滤项目。")
+                        .setNegativeButton("取消",null).setPositiveButton("继续") { _,_ -> exportZip(src) }.show()
+                    else launch(src,share=true)
+                },
+                Tool("打开方式","open",!src.dir) { launch(src,choose=true) },
+                Tool("压缩","zip") {
+                    prompt("压缩为 ZIP",src.name+".zip") { change { docs.pack(src,other ?: parent,it,false) } }
+                },
+                Tool(if (key in saved("marks")) "移除书签" else "书签","star",src.dir) { toggle("marks",src) },
+                Tool(if (key in saved("pinned")) "取消置顶" else "置顶","pin") { toggle("pinned",src) },
+                Tool("属性","info") { details(src) },
+                Tool("路径助手","cmd") { menu(src.name,listOf("复制完整路径" to { copyText(location) },"复制名称" to { copyText(src.name) })) },
+                Tool("校验和","hash") {
+                    if (!src.dir) runEntry("SHA-256 校验")
+                    else async({ docs.treeHash(src) }) { hash ->
+                        AlertDialog.Builder(this@MainActivity).setTitle("目录 SHA-256").setMessage(hash)
+                            .setPositiveButton("复制") { _,_ -> copyText(hash) }.show()
+                    }
+                },
+                Tool(if (key in saved("hidden")) "取消隐藏" else "隐藏","hide") { toggle("hidden",src) },
+                Tool("更多工具","more") { menu(src.name,entries) }
+            )
+            showTools(src.name,tools)
         }
 
         private fun actions(src: Item) {
@@ -391,7 +615,7 @@ class MainActivity : Activity() {
                     .setMessage(src.name + if (src.dir) " 及全部子项目" else "")
                     .setNegativeButton("取消",null).setPositiveButton("删除") { _,_ -> change { docs.delete(src) } }.show()
             })
-            menu(src.name,options)
+            sheet(src,other,parent,options)
         }
     }
 
@@ -489,7 +713,7 @@ class MainActivity : Activity() {
         fun update(job: () -> Unit) = async(job) { toast("操作完成"); again() }
         async({ reader.list(path).sortedWith(compareBy<Entry> { !it.directory }.thenBy { it.name.lowercase() }) }) { rows ->
             val options = mutableListOf<Pair<String, () -> Unit>>()
-            if (path.isNotEmpty()) options.add("↑ 返回上级" to { browse(reader,target,title,path.dropLast(1)) })
+            if (path.isNotEmpty() && path != listOf("Android/data")) options.add("↑ 返回上级" to { browse(reader,target,title,path.dropLast(1)) })
             options.add("刷新目录" to { again() })
             if (reader is WebDav) {
                 options.add("＋ 新建远程文件夹" to { prompt("远程目录名","") { update { reader.mkdir(path+it) } } })
@@ -508,10 +732,23 @@ class MainActivity : Activity() {
                     }
                 })
             }
-            for (row in rows) {
+
+            val rules = FileRules(prefs.getBoolean("dots",true),prefs.getString("filter","").orEmpty())
+            val shown = rows.filter { rules.visible(it.name,it.directory) }
+            if (shown.isEmpty()) options.add("未找到可见文件 · 检查过滤或权限" to { settings() })
+            for (row in shown) {
                 val next = path + row.name
                 options.add((if (row.directory) "▸  " else "    ")+row.name to {
                     val actions = mutableListOf<Pair<String, () -> Unit>>()
+                    if (reader is SystemReader && !row.directory) actions.add("用对应应用打开" to {
+                        async({
+                            val base = File(cacheDir,"exports").apply { mkdirs() }
+                            val tmp = java.nio.file.Files.createTempDirectory(base.toPath(),"view").toFile()
+                            val file = File(tmp,Formats.name(row.name))
+                            file.outputStream().use { reader.download(next,it) }
+                            Item.local(file)
+                        }) { launch(it) }
+                    })
                     if (row.directory) actions.add("打开目录" to { browse(reader,target,title,next) })
                     else actions.add("保存至当前栏" to {
                         prompt("另存至 "+target.name,row.name) { name ->
@@ -535,27 +772,30 @@ class MainActivity : Activity() {
         }
     }
 
+    private var shData = false
     private var shTarget: Item? = null
     private val serviceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(this,StorageService::class.java))
-            .daemon(false).processNameSuffix("storage").version(3)
+            .daemon(false).processNameSuffix("storage").version(4)
     }
     private var bound = false
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: android.os.IBinder) {
             runOnUiThread {
-                if (!isDestroyed) shTarget?.let { browse(SystemReader(IStorage.Stub.asInterface(binder)),it,"Shizuku · 只读") }
+                if (!isDestroyed) shTarget?.let { browse(SystemReader(IStorage.Stub.asInterface(binder)),it,"Shizuku · 只读",
+                    if (shData) listOf("Android/data") else emptyList()) }
             }
         }
         override fun onServiceDisconnected(name: ComponentName) { bound = false }
     }
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { code,result ->
         if (code == 77) {
-            if (result == android.content.pm.PackageManager.PERMISSION_GRANTED) shTarget?.let { connectShizuku(it) }
+            if (result == android.content.pm.PackageManager.PERMISSION_GRANTED) shTarget?.let { connectShizuku(it,shData) }
             else toast("Shizuku 未获授权")
         }
     }
-    private fun connectShizuku(target: Item) {
+    private fun connectShizuku(target: Item, data: Boolean = false) {
+        shData = data
         shTarget = target
         runCatching {
             check(Shizuku.pingBinder()) { "请安装并启动 Shizuku 服务" }
@@ -632,7 +872,11 @@ class MainActivity : Activity() {
             view.setPadding(bars.systemWindowInsetLeft,bars.systemWindowInsetTop,bars.systemWindowInsetRight,bars.systemWindowInsetBottom)
             bars
         }
-        root.addView(label("小李管理器",22f).apply { setTypeface(null,Typeface.BOLD) })
+        root.addView(LinearLayout(this).apply {
+            addView(label("小李管理器",22f).apply { setTypeface(null,Typeface.BOLD) },
+                LinearLayout.LayoutParams(0,-2,1f))
+            addView(button("设置") { settings() },dp(76),dp(48))
+        })
         grant = button("授权读取手机存储 · 两栏自动显示文件") { authorize() }
         root.addView(grant)
         progress = ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
@@ -645,7 +889,7 @@ class MainActivity : Activity() {
             Panel(i).also { row.cell(it.view) }
         }
         root.fill(row)
-        root.addView(label("更多 · AI 分类、WebDAV、Root 和 Shizuku",12f))
+        root.addView(label("点按打开 · 长按管理 · 设置中筛选文件",12f))
         setContentView(root)
         if (!access() && !prefs.getBoolean("explained",false)) {
             prefs.edit().putBoolean("explained",true).apply()
@@ -658,6 +902,13 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
         super.onActivityResult(request,result,data)
+        if (request == 90) {
+            val item = installPending
+            installPending = null
+            if (item != null && packageManager.canRequestPackageInstalls()) launch(item)
+            else toast("安装权限未开启")
+            return
+        }
         if (result != RESULT_OK || request !in 100..101) return
         val uri = data?.data ?: return
         active = request-100

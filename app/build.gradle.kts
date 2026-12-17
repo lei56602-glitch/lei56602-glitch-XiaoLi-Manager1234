@@ -4,12 +4,13 @@ android {
  compileSdk = 35
  buildFeatures { aidl = true }
  buildToolsVersion = "35.0.0"
- defaultConfig { applicationId = "com.xiaoli.manager"; minSdk = 26; targetSdk = 35; versionCode = 3; versionName = "1.2-dev" }
+ defaultConfig { applicationId = "com.xiaoli.manager"; minSdk = 26; targetSdk = 35; versionCode = 4; versionName = "1.3-dev" }
  compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
  kotlinOptions { jvmTarget = "17" }
 }
 dependencies { testImplementation("junit:junit:4.13.2") }
 dependencies {
+    implementation("androidx.core:core:1.15.0")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")

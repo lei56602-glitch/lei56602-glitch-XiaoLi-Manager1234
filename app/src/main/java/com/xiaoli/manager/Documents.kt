@@ -96,6 +96,35 @@ class Documents(private val cr: ContentResolver) {
         }
     }
 
+    fun moveLocal(src: Item, dest: Item) {
+        checkTarget(src,dest)
+        val from = requireNotNull(src.file)
+        val to = File(requireNotNull(dest.file),Formats.name(src.name))
+        require(!to.exists()) { "目标已存在" }
+        require(android.system.Os.stat(from.path).st_dev == android.system.Os.stat(requireNotNull(dest.file).path).st_dev) { "跨存储请使用复制" }
+        check(from.renameTo(to)) { "无法移动，原文件保留" }
+    }
+
+    fun treeHash(src: Item): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val out = DataOutputStream(java.security.DigestOutputStream(object : OutputStream() {
+            override fun write(value: Int) {}
+            override fun write(bytes: ByteArray, off: Int, len: Int) {}
+        },md))
+        fun add(dir: Item, depth: Int) {
+            require(depth < 48) { "目录过深" }
+            val children = list(dir).sortedBy { it.name }
+            out.writeInt(children.size)
+            children.forEach {
+                out.writeBoolean(it.dir)
+                out.writeUTF(it.name)
+                if (it.dir) add(it,depth+1) else out.writeUTF(input(it).use(Formats::digest))
+            }
+        }
+        add(src,0)
+        return Formats.hex(md.digest()).replace(" ","")
+    }
+
     fun copy(src: Item, dest: Item, depth: Int = 0, created: Item? = null) {
         require(depth < 48) { "目录过深" }
         if (created == null) checkTarget(src,dest)

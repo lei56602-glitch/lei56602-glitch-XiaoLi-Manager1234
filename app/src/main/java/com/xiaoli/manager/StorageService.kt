@@ -10,7 +10,11 @@ object SystemPaths {
         require(parts.firstOrNull() in roots)
         parts.forEach { Formats.name(it) }
         val root = File("/"+parts.first()).canonicalFile
-        val file = parts.drop(1).fold(root) { parent, name -> File(parent,name) }
+        return child(root,parts.drop(1))
+    }
+    fun child(base: File, parts: List<String>): File {
+        val root = base.canonicalFile
+        val file = parts.fold(root) { parent, name -> File(parent,Formats.name(name)) }
         require(file.canonicalFile == file && root.path != "/") { "不支持符号链接" }
         return file
     }
@@ -18,7 +22,12 @@ object SystemPaths {
 
 // Instantiated by Shizuku in a separate process. No write or command interface.
 class StorageService : IStorage.Stub() {
-    private fun resolve(path: String) = SystemPaths.resolve(path.split('/'))
+    private fun resolve(path: String): File {
+        val parts = path.split('/')
+        if (parts.take(2) != listOf("Android","data")) return SystemPaths.resolve(parts)
+        val base = File(android.os.Environment.getExternalStorageDirectory(),"Android/data")
+        return SystemPaths.child(base,parts.drop(2))
+    }
     override fun entries(path: String): Array<String> {
         val files = checkNotNull(resolve(path).listFiles()) { "无法读取目录" }
         val rows = files.filter { !Files.isSymbolicLink(it.toPath()) && (it.isFile || it.isDirectory) }
@@ -49,6 +58,7 @@ class SystemReader(private val service: IStorage?) : Reader {
     }
     override fun list(path: List<String>): List<Entry> {
         if (path.isEmpty()) return SystemPaths.roots.map { Entry(it,true) }
+        if (path.first() == "Android/data") requireNotNull(service)
         val rows = service?.entries(path.joinToString("/"))?.asList() ?: ByteArrayOutputStream().let {
             root(path,true,it)
             it.toString("UTF-8").lines().filter { line -> line.isNotEmpty() }
