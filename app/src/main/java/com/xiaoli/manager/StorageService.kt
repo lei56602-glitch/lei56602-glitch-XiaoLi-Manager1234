@@ -1,5 +1,6 @@
 package com.xiaoli.manager
 
+import android.os.Binder
 import android.os.ParcelFileDescriptor
 import java.io.*
 import java.nio.file.Files
@@ -31,27 +32,64 @@ object RestrictedPaths {
     }
 }
 
-// Instantiated by Shizuku in a separate process. No write or command interface.
-class StorageService : IStorage.Stub() {
-    private fun resolve(path: String): File {
+// The user service has a different process UID from the app. Environment's volume
+// query can reject that package/UID combination. Resolve relative paths for the
+// Binder caller's Android profile without requesting a volume list in the service.
+internal class ServiceFiles(private val emulated: File = File("/storage/emulated")) {
+    private companion object {
+        // Android UserHandle.PER_USER_RANGE (not exported by the public SDK).
+        const val UIDS_PER_USER = 100_000
+    }
+
+    fun resolve(path: String, callingUid: Int): File {
+        require(callingUid >= 0) { "无法识别调用用户" }
         val parts = path.split('/')
         val restricted = RestrictedPaths.parse(parts) ?: return SystemPaths.resolve(parts)
-        val base = File(android.os.Environment.getExternalStorageDirectory(),restricted.first)
-        return SystemPaths.child(base,restricted.second)
+        val profile = (callingUid / UIDS_PER_USER).toString()
+        return SystemPaths.child(emulated, listOf(profile) + restricted.first.split('/') + restricted.second)
     }
-    override fun entries(path: String): Array<String> {
-        val files = checkNotNull(resolve(path).listFiles()) { "无法读取目录" }
+
+    fun entries(path: String, callingUid: Int): Array<String> {
+        val files = checkNotNull(resolve(path, callingUid).listFiles()) { "目录不存在或系统未允许读取" }
         val rows = files.filter { !Files.isSymbolicLink(it.toPath()) && (it.isFile || it.isDirectory) }
             .map { it.name + if (it.isDirectory) "/" else "" }
         require(rows.sumOf { it.length+8 } < 200000) { "目录过大" }
         return rows.toTypedArray()
     }
+    fun readableFile(path: String, callingUid: Int): File {
+        val file = resolve(path, callingUid)
+        require(file.isFile) { "文件不存在或系统未允许读取" }
+        return file
+    }
+}
+
+// Instantiated by Shizuku in a separate process. No write or command interface.
+class StorageService : IStorage.Stub() {
+    private val files = ServiceFiles()
+
+    override fun entries(path: String) = files.entries(path, Binder.getCallingUid())
+
     override fun read(path: String): ParcelFileDescriptor {
-        val file = resolve(path)
-        require(file.isFile)
+        val file = files.readableFile(path, Binder.getCallingUid())
         return ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY)
     }
     override fun destroy() = kotlin.system.exitProcess(0)
+}
+
+// Accessed on the UI thread. Repeated taps replace only that panel's request.
+internal class PendingServiceActions<T> {
+    private val actions = linkedMapOf<Int?, (T) -> Unit>()
+
+    fun put(panel: Int?, action: (T) -> Unit) { actions[panel] = action }
+    fun cancel(panel: Int) { actions.remove(panel) }
+    fun clear() = actions.clear()
+    fun isEmpty() = actions.isEmpty()
+
+    fun dispatch(service: T) {
+        val ready = actions.values.toList()
+        clear()
+        ready.forEach { it(service) }
+    }
 }
 
 class SystemReader(private val service: IStorage?) : Reader {

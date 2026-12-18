@@ -25,7 +25,7 @@ gradle clean :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 
 ## 边界
 
-当前为 1.4 开发版。设备端文件提供方、Android Keystore、Android 17 真机兼容性及完整安装流程仍需实测。自动化构建和测试通过后才可发布。
+当前为 1.4.1 开发版。设备端文件提供方、Android Keystore、Android 17 真机兼容性及完整安装流程仍需实测。自动化构建和测试通过后才可发布。
 
 独立开发。使用 AndroidX Core 1.15.0（Apache 2.0）、AOSP apksig 9.5.3、OkHttp 4.12.0（Apache 2.0）、Shizuku API 13.1.5（MIT）、Kotlin 标准库（Apache 2.0）、smali / baksmali / dexlib2 2.5.2（BSD 3-Clause 等）和 ANTLR 运行库（BSD）。许可文本随包放在 `assets/licenses`。
 
@@ -54,3 +54,9 @@ gradle clean :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 - 用户需自行启动 Shizuku 并授权；在授权有效时复用服务连接。服务断开后可点击路径重新连接。系统或 OEM 拒绝读取时保留当前路径并显示失败原因，不宣称绕过系统限制。
 - 点按文件在本地临时副本中打开；长按可选择打开方式或导出到已授权的普通对栏。不提供受限目录写入、删除、修改或任意命令。
 - Android 17 与具体设备的 Shizuku 读取能力仍须真机测试。普通文件和 SAF 持久授权逻辑保持原样。
+
+## 1.4.1 双栏读取修复
+
+- 修复 Shizuku 服务在查询共享存储卷时可能触发的 `callingPackage does not match UID`。服务根据 Binder 调用方所属的安卓用户定位模拟共享存储，列目录与打开文件使用同一套路径校验。不会在读取失败时改用其他用户的目录。
+- 两栏分别等待服务连接。连续点击同一栏只保留最新请求，返回普通目录时取消该栏的等待。升级应用时同步更新 Shizuku 用户服务版本。
+- 验证方法为启动并授权 Shizuku，在两栏的「位置」各选一次 Android/data。分别打开不同子目录，再把其中一栏切换到 Android/obb。确认两栏可独立刷新、返回及只读浏览。实际可见的条目仍受系统授权限制。

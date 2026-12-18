@@ -1,0 +1,5 @@
+<resources>
+    <string name="shizuku_connect">%1$s · 请启动并授权 Shizuku，点此连接</string>
+    <string name="shizuku_loading">%1$s · 正在读取</string>
+    <string name="shizuku_failure">%1$s · 读取失败：%2$s · 点击重试</string>
+</resources>

@@ -198,7 +198,11 @@ class MainActivity : Activity() {
         private var restrictedPath: List<String>? = null
         val restrictedActive get() = restrictedPath != null
         val current get() = if (restrictedActive) null else stack.lastOrNull()
-        fun leaveRestricted() { restrictedPath = null; revision++ }
+        fun leaveRestricted() {
+            shPending.cancel(index)
+            restrictedPath = null
+            revision++
+        }
         private val path = label("")
         private val list = ListView(this@MainActivity)
         private var items = emptyList<Item>()
@@ -389,7 +393,7 @@ class MainActivity : Activity() {
         private fun more() {
             if (restrictedActive) {
                 menu("授权目录 · 只读", listOf(
-                    "重新连接或刷新" to { withShizuku { if (restrictedActive) refresh() } },
+                    "重新连接或刷新" to { connectRestricted() },
                     "返回普通文件浏览" to { leaveRestricted(); refresh() }
                 ))
                 return
@@ -419,8 +423,12 @@ class MainActivity : Activity() {
             require(root in RestrictedPaths.roots)
             active = index
             restrictedPath = listOf(root)
-            refresh()
-            withShizuku { if (restrictedActive) refresh() }
+            if (authorizedService() == null) refreshRestricted()
+            connectRestricted()
+        }
+
+        private fun connectRestricted() {
+            withShizuku(index) { if (restrictedActive) refreshRestricted() }
         }
 
         private fun refreshRestricted() {
@@ -432,11 +440,11 @@ class MainActivity : Activity() {
             val location = "/"+here.joinToString("/")
             val service = authorizedService()
             if (service == null) {
-                path.text = "$location · 需要已启动并授权的 Shizuku，点此连接"
-                path.setOnClickListener { withShizuku { if (restrictedActive) refresh() } }
+                path.text = getString(R.string.shizuku_connect, location)
+                path.setOnClickListener { connectRestricted() }
                 return
             }
-            path.text = "$location · 正在读取"
+            path.text = getString(R.string.shizuku_loading, location)
             path.setOnClickListener(null)
             async({ runCatching { SystemReader(service).list(here) } }) { result ->
                 if (revision != ticket || restrictedPath != here) return@async
@@ -446,8 +454,9 @@ class MainActivity : Activity() {
                     })
                     render()
                 }.onFailure {
-                    path.text = "$location · 读取失败："+(it.message ?: it.javaClass.simpleName)+" · 点击重试"
-                    path.setOnClickListener { withShizuku { if (restrictedActive) refresh() } }
+                    val reason = it.message ?: it.javaClass.simpleName
+                    path.text = getString(R.string.shizuku_failure, location, reason)
+                    path.setOnClickListener { connectRestricted() }
                 }
             }
         }
@@ -843,12 +852,12 @@ class MainActivity : Activity() {
     }
 
     private var shService: IStorage? = null
-    private var shPending: ((IStorage) -> Unit)? = null
+    private val shPending = PendingServiceActions<IStorage>()
     private var shPermissionPending = false
     private var shBinding = false
     private val serviceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(this,StorageService::class.java))
-            .daemon(false).processNameSuffix("storage").version(5)
+            .daemon(false).processNameSuffix("storage").version(BuildConfig.VERSION_CODE)
     }
     private var bound = false
 
@@ -864,18 +873,18 @@ class MainActivity : Activity() {
                 if (isDestroyed) return@runOnUiThread
                 shBinding = false
                 shService = IStorage.Stub.asInterface(binder)
-                val action = shPending
-                shPending = null
                 val service = authorizedService()
-                if (service == null) toast("Shizuku 服务未授权或不可用")
-                else action?.invoke(service)
+                if (service == null) {
+                    shPending.clear()
+                    toast("Shizuku 服务未授权或不可用")
+                } else shPending.dispatch(service)
             }
         }
         override fun onServiceDisconnected(name: ComponentName) {
             runOnUiThread {
                 shService = null
                 shBinding = false
-                shPending = null
+                shPending.clear()
                 if (!isDestroyed && ::panels.isInitialized) panels.filter { it.restrictedActive }.forEach { it.refresh() }
             }
         }
@@ -883,18 +892,23 @@ class MainActivity : Activity() {
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { code,result ->
         if (code == 77) runOnUiThread {
             shPermissionPending = false
-            val action = shPending
-            shPending = null
             if (result == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                if (action != null) withShizuku(action)
-            } else toast("Shizuku 未获授权，请在 Shizuku 中允许小李管理器")
+                if (!shPending.isEmpty()) requestShizuku()
+            } else {
+                shPending.clear()
+                toast("Shizuku 未获授权，请在 Shizuku 中允许小李管理器")
+            }
         }
     }
 
-    private fun withShizuku(action: (IStorage) -> Unit) {
+    private fun withShizuku(panel: Int? = null, action: (IStorage) -> Unit) {
+        shPending.put(panel, action)
+        requestShizuku()
+    }
+
+    private fun requestShizuku() {
         val existing = authorizedService()
-        if (existing != null) { action(existing); return }
-        shPending = action
+        if (existing != null) { shPending.dispatch(existing); return }
         runCatching {
             check(Shizuku.pingBinder()) { "请先安装并启动 Shizuku 服务，再点击连接" }
             if (Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -912,7 +926,7 @@ class MainActivity : Activity() {
                 bound = true
             }
         }.onFailure {
-            shPending = null
+            shPending.clear()
             shBinding = false
             shPermissionPending = false
             toast(it.message ?: "无法连接 Shizuku")
@@ -1042,7 +1056,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         Shizuku.removeRequestPermissionResultListener(permissionListener)
-        shPending = null
+        shPending.clear()
         shService = null
         if (bound) runCatching { Shizuku.unbindUserService(serviceArgs,connection,true) }
         worker.shutdown()
