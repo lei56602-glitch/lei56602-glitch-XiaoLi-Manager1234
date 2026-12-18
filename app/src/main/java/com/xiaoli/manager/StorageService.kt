@@ -20,13 +20,24 @@ object SystemPaths {
     }
 }
 
+object RestrictedPaths {
+    val roots = listOf("Android/data","Android/obb")
+    fun rootFor(file: File, shared: File): String? = roots.firstOrNull { File(shared,it).absolutePath == file.absolutePath }
+    fun parse(parts: List<String>): Pair<String,List<String>>? {
+        val root = parts.take(2).joinToString("/")
+        if (root !in roots) return null
+        val children = parts.drop(2).map { Formats.name(it) }
+        return root to children
+    }
+}
+
 // Instantiated by Shizuku in a separate process. No write or command interface.
 class StorageService : IStorage.Stub() {
     private fun resolve(path: String): File {
         val parts = path.split('/')
-        if (parts.take(2) != listOf("Android","data")) return SystemPaths.resolve(parts)
-        val base = File(android.os.Environment.getExternalStorageDirectory(),"Android/data")
-        return SystemPaths.child(base,parts.drop(2))
+        val restricted = RestrictedPaths.parse(parts) ?: return SystemPaths.resolve(parts)
+        val base = File(android.os.Environment.getExternalStorageDirectory(),restricted.first)
+        return SystemPaths.child(base,restricted.second)
     }
     override fun entries(path: String): Array<String> {
         val files = checkNotNull(resolve(path).listFiles()) { "无法读取目录" }
@@ -58,7 +69,7 @@ class SystemReader(private val service: IStorage?) : Reader {
     }
     override fun list(path: List<String>): List<Entry> {
         if (path.isEmpty()) return SystemPaths.roots.map { Entry(it,true) }
-        if (path.first() == "Android/data") requireNotNull(service)
+        if (path.first() in RestrictedPaths.roots) requireNotNull(service) { "此目录需要已授权的 Shizuku" }
         val rows = service?.entries(path.joinToString("/"))?.asList() ?: ByteArrayOutputStream().let {
             root(path,true,it)
             it.toString("UTF-8").lines().filter { line -> line.isNotEmpty() }

@@ -25,7 +25,7 @@ gradle clean :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 
 ## 边界
 
-当前为 1.3 开发版。设备端文件提供方、Android Keystore、Android 17 真机兼容性及完整安装流程仍需实测。自动化构建和测试通过后才可发布。
+当前为 1.4 开发版。设备端文件提供方、Android Keystore、Android 17 真机兼容性及完整安装流程仍需实测。自动化构建和测试通过后才可发布。
 
 独立开发。使用 AndroidX Core 1.15.0（Apache 2.0）、AOSP apksig 9.5.3、OkHttp 4.12.0（Apache 2.0）、Shizuku API 13.1.5（MIT）、Kotlin 标准库（Apache 2.0）、smali / baksmali / dexlib2 2.5.2（BSD 3-Clause 等）和 ANTLR 运行库（BSD）。许可文本随包放在 `assets/licenses`。
 
@@ -47,3 +47,10 @@ gradle clean :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 - 点按文件调用系统兼容应用。图片使用默认图片查看器；APK 需要系统允许安装来源，安装仍需手动确认。长按选择「打开方式」可以临时指定应用。应用通过 content URI 授予单个文件的临时读取权限。
 - 长按打开双列操作菜单。移动限同一文件系统的本地目录。文件夹书签在「位置」中查看。路径助手可复制完整路径或名称，目录校验和按名称排序后汇总目录结构及文件 SHA-256。
 - 在「位置」中选择 Android/data。普通权限可能只能看到部分目录。Shizuku 只读入口需用户授权，支持浏览、临时打开文件和导出到另一栏。设备仍可能拒绝访问，不提供强制解锁或系统写入。
+
+## 1.4 授权目录浏览
+
+- 双栏的「位置」增加 Android/data 和 Android/obb 只读入口。点按子目录直接进入，上级与系统返回键返回上一层。无需重复选择系统目录或指定导出目标。
+- 用户需自行启动 Shizuku 并授权；在授权有效时复用服务连接。服务断开后可点击路径重新连接。系统或 OEM 拒绝读取时保留当前路径并显示失败原因，不宣称绕过系统限制。
+- 点按文件在本地临时副本中打开；长按可选择打开方式或导出到已授权的普通对栏。不提供受限目录写入、删除、修改或任意命令。
+- Android 17 与具体设备的 Shizuku 读取能力仍须真机测试。普通文件和 SAF 持久授权逻辑保持原样。

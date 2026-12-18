@@ -4,7 +4,7 @@ android {
  compileSdk = 35
  buildFeatures { aidl = true }
  buildToolsVersion = "35.0.0"
- defaultConfig { applicationId = "com.xiaoli.manager"; minSdk = 26; targetSdk = 35; versionCode = 4; versionName = "1.3-dev" }
+ defaultConfig { applicationId = "com.xiaoli.manager"; minSdk = 26; targetSdk = 35; versionCode = 5; versionName = "1.4-dev" }
  compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
  kotlinOptions { jvmTarget = "17" }
 }

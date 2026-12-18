@@ -39,6 +39,19 @@ class ToolsTest {
         assertEquals(listOf("system","vendor","product"),SystemReader(null).list(emptyList()).map { it.name })
     }
 
+    @Test fun restrictedPaths() {
+        val shared = File("/storage/emulated/0")
+        assertEquals("Android/data",RestrictedPaths.rootFor(File(shared,"Android/data"),shared))
+        assertEquals("Android/obb",RestrictedPaths.rootFor(File(shared,"Android/obb"),shared))
+        assertNull(RestrictedPaths.rootFor(File(shared,"Android/media"),shared))
+        assertEquals("Android/data" to listOf("com.example","files"),RestrictedPaths.parse(listOf("Android","data","com.example","files")))
+        assertEquals("Android/obb" to emptyList<String>(),RestrictedPaths.parse(listOf("Android","obb")))
+        assertNull(RestrictedPaths.parse(listOf("Android","media")))
+        assertThrows(IllegalArgumentException::class.java) { RestrictedPaths.parse(listOf("Android","data","..")) }
+        assertThrows(IllegalArgumentException::class.java) { RestrictedPaths.parse(listOf("Android","obb","a/b")) }
+        assertThrows(IllegalArgumentException::class.java) { SystemReader(null).list(listOf("Android/obb")) }
+    }
+
     private val base = "https://example.org/dav/"
     private fun client(handler: (Request) -> Pair<Int,String>): WebDav {
         val http = OkHttpClient.Builder().addInterceptor { chain ->

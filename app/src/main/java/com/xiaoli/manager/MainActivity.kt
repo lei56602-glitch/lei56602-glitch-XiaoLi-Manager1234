@@ -195,7 +195,10 @@ class MainActivity : Activity() {
     inner class Panel(val index: Int) {
         val view = column()
         val stack = mutableListOf<Item>()
-        val current get() = stack.lastOrNull()
+        private var restrictedPath: List<String>? = null
+        val restrictedActive get() = restrictedPath != null
+        val current get() = if (restrictedActive) null else stack.lastOrNull()
+        fun leaveRestricted() { restrictedPath = null; revision++ }
         private val path = label("")
         private val list = ListView(this@MainActivity)
         private var items = emptyList<Item>()
@@ -206,10 +209,8 @@ class MainActivity : Activity() {
             bar.cell(button("位置") {
                 menu("切换位置",listOf(
                     "手机内部存储" to { if (access()) storage() else authorize() },
-                    "Android/data" to {
-                        val data = File(android.os.Environment.getExternalStorageDirectory(),"Android/data")
-                        dataAccess(Item(Uri.fromFile(data),"data",true))
-                    },
+                    "Android/data" to { enterRestricted("Android/data") },
+                    "Android/obb" to { enterRestricted("Android/obb") },
                     "书签" to { bookmarks() },
                     "选择其他目录" to { pick() }
                 ))
@@ -223,14 +224,19 @@ class MainActivity : Activity() {
             list.setOnItemClickListener { _,_,i,_ ->
                 active = index
                 val item = items[i]
+                val restricted = restrictedPath
+                val root = item.file?.let { RestrictedPaths.rootFor(it,android.os.Environment.getExternalStorageDirectory()) }
                 when {
+                    restricted != null -> {
+                        if (item.dir) { restrictedPath = restricted + item.name; refresh() }
+                        else restrictedFile(item,false)
+                    }
                     !item.dir -> launch(item)
-                    item.file == File(android.os.Environment.getExternalStorageDirectory(),"Android/data") &&
-                        android.os.Build.VERSION.SDK_INT >= 30 -> dataAccess(item)
+                    root != null && android.os.Build.VERSION.SDK_INT >= 30 -> enterRestricted(root)
                     else -> { stack.add(item); refresh() }
                 }
             }
-            list.setOnItemLongClickListener { _,_,i,_ -> active = index; actions(items[i]); true }
+            list.setOnItemLongClickListener { _,_,i,_ -> active = index; if (restrictedActive) restrictedActions(items[i]) else actions(items[i]); true }
 
         }
 
@@ -256,6 +262,7 @@ class MainActivity : Activity() {
         }
 
         fun restore() {
+            leaveRestricted()
             val tree = prefs.getString("$index",null)
             if (tree != null && contentResolver.persistedUriPermissions.any { it.uri.toString() == tree && it.isReadPermission }) {
                 stack.clear()
@@ -286,6 +293,7 @@ class MainActivity : Activity() {
         }
 
         fun storage() {
+            leaveRestricted()
             stack.clear()
             val root = android.os.Environment.getExternalStorageDirectory()
             stack.add(Item(Uri.fromFile(root),"内部存储",true))
@@ -294,10 +302,17 @@ class MainActivity : Activity() {
 
         fun up() {
             active = index
+            val restricted = restrictedPath
+            if (restricted != null) {
+                if (restricted.size > 1) restrictedPath = restricted.dropLast(1) else leaveRestricted()
+                refresh()
+                return
+            }
             if (stack.size > 1) { stack.removeAt(stack.lastIndex); refresh() }
         }
 
         fun refresh() {
+            if (restrictedActive) { refreshRestricted(); return }
             query = ""
             val id = ++revision
             list.adapter = null
@@ -327,16 +342,12 @@ class MainActivity : Activity() {
         }
 
         private fun render() {
-            val location = if (query.isEmpty()) current?.file?.absolutePath ?: current?.name else "搜索 · $query"
+            val location = restrictedPath?.let { "/"+it.joinToString("/")+" · 只读" }
+                ?: if (query.isEmpty()) current?.file?.absolutePath ?: current?.name else "搜索 · $query"
             path.text = getString(R.string.location,location,items.size)
             if (items.isEmpty()) {
-                path.text = if (current?.file == File(android.os.Environment.getExternalStorageDirectory(),"Android/data"))
-                    "系统限制或目录为空 · 点此选择授权方式" else "无可见项目 · 点此检查过滤"
-                path.setOnClickListener {
-                    val here = current
-                    if (here?.file == File(android.os.Environment.getExternalStorageDirectory(),"Android/data")) dataAccess(requireNotNull(here))
-                    else settings()
-                }
+                path.text = if (restrictedActive) "$location · 无可见项目" else "无可见项目 · 点此检查过滤"
+                path.setOnClickListener { if (restrictedActive) refresh() else settings() }
             }
             list.adapter = object : BaseAdapter() {
                 override fun getCount() = items.size
@@ -376,6 +387,13 @@ class MainActivity : Activity() {
         }
 
         private fun more() {
+            if (restrictedActive) {
+                menu("授权目录 · 只读", listOf(
+                    "重新连接或刷新" to { withShizuku { if (restrictedActive) refresh() } },
+                    "返回普通文件浏览" to { leaveRestricted(); refresh() }
+                ))
+                return
+            }
             val dir = current ?: return toast("请先选择目录")
             menu(dir.name, listOf(
                 "AI 分类整理 · 本机" to {
@@ -397,30 +415,81 @@ class MainActivity : Activity() {
             ))
         }
 
-        private fun dataAccess(dir: Item) {
-            val target = panels[1-index].current ?: current
-            menu("Android/data · 系统可能限制访问",listOf(
-                "普通浏览（仅显示系统允许的内容）" to {
-                    if (!access()) authorize()
-                    else {
-                        val root = android.os.Environment.getExternalStorageDirectory()
-                        stack.clear()
-                        stack.add(Item(Uri.fromFile(root),"内部存储",true))
-                        stack.add(Item(Uri.fromFile(File(root,"Android")),"Android",true))
-                        stack.add(dir)
-                        refresh()
+        private fun enterRestricted(root: String) {
+            require(root in RestrictedPaths.roots)
+            active = index
+            restrictedPath = listOf(root)
+            refresh()
+            withShizuku { if (restrictedActive) refresh() }
+        }
+
+        private fun refreshRestricted() {
+            val here = restrictedPath ?: return
+            val ticket = ++revision
+            query = ""
+            items = emptyList()
+            list.adapter = null
+            val location = "/"+here.joinToString("/")
+            val service = authorizedService()
+            if (service == null) {
+                path.text = "$location · 需要已启动并授权的 Shizuku，点此连接"
+                path.setOnClickListener { withShizuku { if (restrictedActive) refresh() } }
+                return
+            }
+            path.text = "$location · 正在读取"
+            path.setOnClickListener(null)
+            async({ runCatching { SystemReader(service).list(here) } }) { result ->
+                if (revision != ticket || restrictedPath != here) return@async
+                result.onSuccess { rows ->
+                    items = visible(rows.sortedWith(compareBy<Entry> { !it.directory }.thenBy { it.name.lowercase() }).map {
+                        Item(Uri.parse("xiaoli-readonly:"+Uri.encode((here+it.name).joinToString("/"))),it.name,it.directory)
+                    })
+                    render()
+                }.onFailure {
+                    path.text = "$location · 读取失败："+(it.message ?: it.javaClass.simpleName)+" · 点击重试"
+                    path.setOnClickListener { withShizuku { if (restrictedActive) refresh() } }
+                }
+            }
+        }
+
+        private fun restrictedFile(item: Item, choose: Boolean) {
+            val here = restrictedPath ?: return
+            val source = here + item.name
+            withShizuku { service ->
+                async({
+                    val base = File(cacheDir,"exports").apply { mkdirs() }
+                    base.listFiles()?.filter { System.currentTimeMillis()-it.lastModified() > 86400000 }
+                        ?.forEach { it.deleteRecursively() }
+                    val tmp = java.nio.file.Files.createTempDirectory(base.toPath(),"view").toFile()
+                    try {
+                        val file = File(tmp,Formats.name(item.name))
+                        file.outputStream().use { SystemReader(service).download(source,it) }
+                        Item.local(file)
+                    } catch (e: Exception) { tmp.deleteRecursively(); throw e }
+                }) { launch(it,choose=choose) }
+            }
+        }
+
+        private fun restrictedActions(item: Item) {
+            val here = restrictedPath ?: return
+            val source = here+item.name
+            val options = mutableListOf<Pair<String,()->Unit>>()
+            if (item.dir) options.add("打开目录" to { restrictedPath = source; refresh() })
+            else {
+                options.add("打开方式" to { restrictedFile(item,true) })
+                val target = panels[1-index].current
+                if (target != null) options.add("另存到对栏" to {
+                    prompt("另存至 "+target.name,item.name) { name ->
+                        withShizuku { service ->
+                            change { docs.create(target,name,false) { dst ->
+                                docs.output(dst).use { SystemReader(service).download(source,it) }
+                            } }
+                        }
                     }
-                },
-                "Shizuku 授权只读浏览并导出" to {
-                    if (target == null) toast("请先选择一个保存目录")
-                    else AlertDialog.Builder(this@MainActivity).setTitle("读取共享存储 Android/data")
-                        .setMessage("仅在已授权的 Shizuku 服务允许时读取。保存位置为 "+(target.file?.path ?: target.name))
-                        .setNegativeButton("取消",null).setPositiveButton("继续") { _,_ ->
-                            connectShizuku(target,true)
-                        }.show()
-                },
-                "通过系统文件选择器授权" to { pick() }
-            ))
+                })
+            }
+            options.add("复制路径" to { copyText("/"+source.joinToString("/")) })
+            menu(item.name+" · 只读",options)
         }
 
         private fun bookmarks() {
@@ -441,6 +510,7 @@ class MainActivity : Activity() {
                                 val tree = android.provider.DocumentsContract.buildTreeDocumentUri(
                                     requireNotNull(uri.authority),android.provider.DocumentsContract.getTreeDocumentId(uri))
                                 prefs.edit().putString("$index",tree.toString()).apply()
+                                leaveRestricted()
                                 stack.clear()
                                 stack.add(docs.root(tree))
                                 if (stack.last().id != folder.id) stack.add(folder)
@@ -772,41 +842,85 @@ class MainActivity : Activity() {
         }
     }
 
-    private var shData = false
-    private var shTarget: Item? = null
+    private var shService: IStorage? = null
+    private var shPending: ((IStorage) -> Unit)? = null
+    private var shPermissionPending = false
+    private var shBinding = false
     private val serviceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(this,StorageService::class.java))
-            .daemon(false).processNameSuffix("storage").version(4)
+            .daemon(false).processNameSuffix("storage").version(5)
     }
     private var bound = false
+
+    private fun authorizedService(): IStorage? = runCatching {
+        shService?.takeIf { Shizuku.pingBinder() &&
+            Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            it.asBinder().isBinderAlive }
+    }.getOrNull()
+
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: android.os.IBinder) {
             runOnUiThread {
-                if (!isDestroyed) shTarget?.let { browse(SystemReader(IStorage.Stub.asInterface(binder)),it,"Shizuku · 只读",
-                    if (shData) listOf("Android/data") else emptyList()) }
+                if (isDestroyed) return@runOnUiThread
+                shBinding = false
+                shService = IStorage.Stub.asInterface(binder)
+                val action = shPending
+                shPending = null
+                val service = authorizedService()
+                if (service == null) toast("Shizuku 服务未授权或不可用")
+                else action?.invoke(service)
             }
         }
-        override fun onServiceDisconnected(name: ComponentName) { bound = false }
-    }
-    private val permissionListener = Shizuku.OnRequestPermissionResultListener { code,result ->
-        if (code == 77) {
-            if (result == android.content.pm.PackageManager.PERMISSION_GRANTED) shTarget?.let { connectShizuku(it,shData) }
-            else toast("Shizuku 未获授权")
+        override fun onServiceDisconnected(name: ComponentName) {
+            runOnUiThread {
+                shService = null
+                shBinding = false
+                shPending = null
+                if (!isDestroyed && ::panels.isInitialized) panels.filter { it.restrictedActive }.forEach { it.refresh() }
+            }
         }
     }
-    private fun connectShizuku(target: Item, data: Boolean = false) {
-        shData = data
-        shTarget = target
+    private val permissionListener = Shizuku.OnRequestPermissionResultListener { code,result ->
+        if (code == 77) runOnUiThread {
+            shPermissionPending = false
+            val action = shPending
+            shPending = null
+            if (result == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                if (action != null) withShizuku(action)
+            } else toast("Shizuku 未获授权，请在 Shizuku 中允许小李管理器")
+        }
+    }
+
+    private fun withShizuku(action: (IStorage) -> Unit) {
+        val existing = authorizedService()
+        if (existing != null) { action(existing); return }
+        shPending = action
         runCatching {
-            check(Shizuku.pingBinder()) { "请安装并启动 Shizuku 服务" }
+            check(Shizuku.pingBinder()) { "请先安装并启动 Shizuku 服务，再点击连接" }
             if (Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                Shizuku.requestPermission(77)
-            } else {
-                if (bound) Shizuku.unbindUserService(serviceArgs,connection,true)
+                if (!shPermissionPending) {
+                    shPermissionPending = true
+                    Shizuku.requestPermission(77)
+                }
+            } else if (!shBinding) {
+                if (bound) {
+                    Shizuku.unbindUserService(serviceArgs,connection,true)
+                    bound = false
+                }
+                shBinding = true
                 Shizuku.bindUserService(serviceArgs,connection)
                 bound = true
             }
-        }.onFailure { toast(it.message ?: "无法连接 Shizuku") }
+        }.onFailure {
+            shPending = null
+            shBinding = false
+            shPermissionPending = false
+            toast(it.message ?: "无法连接 Shizuku")
+        }
+    }
+
+    private fun connectShizuku(target: Item) {
+        withShizuku { browse(SystemReader(it),target,"Shizuku · 只读") }
     }
 
     private lateinit var grant: TextView
@@ -919,15 +1033,17 @@ class MainActivity : Activity() {
             contentResolver.takePersistableUriPermission(uri,mode)
             prefs.edit().putString("$active",uri.toString()).apply()
         }.onFailure { toast("仅本次访问有效") }
-        panels[active].apply { stack.clear(); stack.add(docs.root(uri)); refresh() }
+        panels[active].apply { leaveRestricted(); stack.clear(); stack.add(docs.root(uri)); refresh() }
     }
 
     override fun onBackPressed() {
-        if (panels[active].stack.size > 1) panels[active].up() else super.onBackPressed()
+        if (panels[active].restrictedActive || panels[active].stack.size > 1) panels[active].up() else super.onBackPressed()
     }
 
     override fun onDestroy() {
         Shizuku.removeRequestPermissionResultListener(permissionListener)
+        shPending = null
+        shService = null
         if (bound) runCatching { Shizuku.unbindUserService(serviceArgs,connection,true) }
         worker.shutdown()
         super.onDestroy()
