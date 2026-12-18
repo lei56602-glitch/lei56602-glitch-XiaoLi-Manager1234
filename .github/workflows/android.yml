@@ -1,10 +1,19 @@
-name: Android development build
-on: [push, workflow_dispatch]
+name: Android 15 two-panel smoke test
+on:
+  push:
+    branches: [ci/check-shizuku-141]
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
-  build:
+  smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -12,8 +21,49 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - run: gradle :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+      - name: Install Android 15 test image
+        run: |
+          set -e
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "emulator" "system-images;android-35;default;x86_64" "platforms;android-35" "build-tools;35.0.0"
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n XL -k 'system-images;android-35;default;x86_64' -d pixel_4
+          curl -fsSL --retry 2 https://github.com/RikkaApps/Shizuku/releases/download/v13.6.0/shizuku-v13.6.0.r1086.2650830c-release.apk -o /tmp/shizuku.apk
+          echo '6e273ab0e991c4e79bc8b1bbb9b9dd739ccac1a8712a541a214078886b7b790f  /tmp/shizuku.apk' | sha256sum --check
+      - name: Build both revisions with one ephemeral debug certificate
+        run: |
+          mkdir /tmp/v14
+          git archive a56417887854e69139b8a2bafb67b2e823b00c39 | tar -xC /tmp/v14
+          gradle -p /tmp/v14 :app:assembleDebug
+          gradle :app:assembleDebug :app:testDebugUnitTest
+      - name: Verify both panels on an authorized emulator
+        run: |
+          mkdir -p results
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_SERIAL=emulator-5554
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd XL -port 5554 -accel on -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none -no-metrics > /tmp/emu-xl.log 2>&1 &
+          trap 'tail -25 /tmp/emu-xl.log; adb emu kill || true' EXIT
+          timeout 240 bash -c 'until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do sleep 3; done'
+          adb shell wm dismiss-keyguard
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell settings put system screen_off_timeout 1800000
+          adb shell id
+          adb install -r /tmp/shizuku.apk
+          adb install -r -t /tmp/v14/app/build/outputs/apk/debug/app-debug.apk
+          adb shell am start -W -n moe.shizuku.privileged.api/moe.shizuku.manager.MainActivity
+          sleep 3
+          starter=$(adb shell pm path moe.shizuku.privileged.api |head -1|sed 's|^package:||;s|/base.apk.*||')
+          adb shell "$starter/lib/x86_64/libshizuku.so"
+          sleep 4
+          adb shell appops set --uid com.xiaoli.manager MANAGE_EXTERNAL_STORAGE allow
+          adb shell 'mkdir -p /sdcard/Android/data/com.xiaoli.manager/files/cloud-check; echo cloudtest > /sdcard/Android/data/com.xiaoli.manager/files/cloud-check/readme.txt; mkdir -p /sdcard/Android/obb/com.xiaoli.manager; ls /sdcard/Android/data/ /sdcard/Android/obb/'
+          python -u .github/check_panels.py
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: development-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: cloud-test-screens
+          path: results/
+          retention-days: 3
+          if-no-files-found: ignore
