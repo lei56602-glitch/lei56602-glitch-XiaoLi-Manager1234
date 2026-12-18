@@ -9,6 +9,8 @@ jobs:
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 18
+    env:
+      ANDROID_AVD_HOME: /tmp/xl-avd
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,7 +28,11 @@ jobs:
           set -e
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "emulator" "system-images;android-35;default;x86_64" "platforms;android-35" "build-tools;35.0.0"
-          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n XL -k 'system-images;android-35;default;x86_64' -d pixel_4
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n XL -p "$ANDROID_AVD_HOME/XL.avd" -k 'system-images;android-35;default;x86_64' -d pixel_4
+          test -s "$ANDROID_AVD_HOME/XL.avd/config.ini"
+          printf 'avd.ini.encoding=UTF-8\npath=%s/XL.avd\ntarget=android-35\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/XL.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -x XL
           curl -fsSL --retry 2 https://github.com/RikkaApps/Shizuku/releases/download/v13.6.0/shizuku-v13.6.0.r1086.2650830c-release.apk -o /tmp/shizuku.apk
           echo '6e273ab0e991c4e79bc8b1bbb9b9dd739ccac1a8712a541a214078886b7b790f  /tmp/shizuku.apk' | sha256sum --check
       - name: Build both revisions with one ephemeral debug certificate
@@ -41,9 +47,12 @@ jobs:
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           export ANDROID_SERIAL=emulator-5554
           adb start-server
-          "$ANDROID_HOME/emulator/emulator" -avd XL -port 5554 -accel on -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none -no-metrics > /tmp/emu-xl.log 2>&1 &
+          "$ANDROID_HOME/emulator/emulator" -avd XL -port 5554 -accel on -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -feature -Vulkan -camera-back none -camera-front none -no-metrics > /tmp/emu-xl.log 2>&1 &
+          export emulator_pid=$!
           trap 'tail -25 /tmp/emu-xl.log; adb emu kill || true' EXIT
-          timeout 240 bash -c 'until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do sleep 3; done'
+          timeout 240 bash -ec 'until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do kill -0 "$emulator_pid"; sleep 3; done'
+          adb shell getprop ro.build.version.release
+          adb shell sm list-volumes all
           adb shell wm dismiss-keyguard
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
